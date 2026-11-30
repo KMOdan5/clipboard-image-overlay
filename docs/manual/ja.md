@@ -141,8 +141,7 @@ OBS の「設定」→「ホットキー」で「画像を 'Clipboard Image' に
 | 設定... | 設定画面を開きます。 |
 | 削除 | 画像をごみ箱に移動します。表示中の画像を削除すると、画像はすぐに非表示になります。 |
 
-<!-- 画像: 表示履歴のドック(docs/images/history-dock.png)。強調された画像が分かるもの。画像を置いたら、次の行のコメントの記号を消す -->
-<!-- <img src="../images/history-dock.png" width="400" alt="Clipboard Image の表示履歴のドック"> -->
+<img src="../images/history-dock.png" width="600" alt="Clipboard Image の表示履歴のドック">
 
 ### 前の画像を表示する
 
