@@ -7,7 +7,7 @@
  *
  * @details
  * 実装は settings.cpp。設定画面(settings-dialog.cpp)で変更し、
- * 自動で消す処理(auto-hide.cpp)と表示処理(image-display.cpp)が読む。
+ * 自動で消す処理(auto-hide.cpp)・表示処理(image-display.cpp)・古い画像の掃除(clipboard-capture.cpp)が読む。
  *
  * 保存先: プラグインの設定フォルダの settings.json
  * (Windows: %APPDATA%/obs-studio/plugin_config/clipboard-image-overlay/settings.json)。
@@ -26,6 +26,14 @@ constexpr int DISPLAY_SECONDS_MAX = 999;
 constexpr int MAX_SIZE_PERCENT_MIN = 10;
 /// @brief 最大サイズ(画面に対する割合、%)の上限。
 constexpr int MAX_SIZE_PERCENT_MAX = 100;
+/// @brief 上限枚数(保存する画像の枚数)の下限。
+constexpr int MAX_SAVED_IMAGES_MIN = 1;
+/**
+ * @brief 上限枚数(保存する画像の枚数)の上限。表示時間と同じく、入力欄に 3 桁まで入れられる、と直感的に分かる値にする。
+ * @details 表示履歴のドックはサムネイルをメモリに持つ(1 枚あたり最大で約 130KB、拡大率 150% の画面で約 290KB)。
+ *          999 枚たまると約 130〜290MB になる。
+ */
+constexpr int MAX_SAVED_IMAGES_MAX = 999;
 
 /**
  * @brief プラグインの設定値。初期値が既定値。
@@ -38,8 +46,9 @@ struct PluginSettings {
 	int display_seconds = 10;
 
 	/**
-	 * @brief 画像の最大の大きさ(キャンバスの幅・高さに対する割合、%)。これを超える画像は縮小する。
+	 * @brief 画像の最大の大きさ(キャンバスの面積に対する割合、%)。これを超える画像は縮小する。
 	 * @details
+	 * 最大の幅と高さは、キャンバスの幅と高さにそれぞれ √(割合) をかけて出す(max_size_side_ratio())。
 	 * Clipboard Image の境界が「自動」のときだけ使う。大きさを自分で決めたい配信者は、境界の種類を
 	 * 「内側に合わせる」などに変える(その場合プラグインは大きさを変えない)。
 	 * 縮小のオン/オフは設けない(境界の種類で足りるため)。
@@ -61,7 +70,39 @@ struct PluginSettings {
 	 * 非表示はこの設定に関係なく、いつもコピーにも行う(トランジションでプログラムに出た画像が残らないように)。
 	 */
 	bool studio_mode_show_on_program = false;
+
+	/**
+	 * @brief 保存フォルダに残す画像の枚数。これより古い画像は自動で削除する。
+	 * @details
+	 * 表示履歴のドックは保存フォルダの画像をそのまま並べるので、ふだんはこの枚数まで並ぶ。
+	 * 上限は枚数で決める。保存期間や容量では決めない(プラグインが動くのは画像を表示したときだけで、
+	 * 表示履歴のドックも枚数に上限がある前提で作っているため)。「削除しない」設定も持たない(画像が際限なく増えるため)。
+	 * 変更は、次に画像を表示したとき(または OBS の起動時)の掃除から反映する。下げても、その場では削除しない。
+	 * 既定は 50 枚。
+	 */
+	int max_saved_images = 50;
 };
+
+/**
+ * @brief 「最大サイズの割合」から、キャンバスの幅と高さにかける割合を出す。
+ *
+ * @details
+ * 最大サイズの割合は、キャンバスの面積に対する割合として扱う。キャンバスと同じ縦横比の枠で、
+ * 面積が「キャンバスの面積 × 割合」になるように、幅と高さにはそれぞれ √(割合) をかける。
+ * 枠はキャンバスと同じ形でキャンバスより小さいので、中心に置いた画像が画面からはみ出すことはない。
+ *
+ * 例: 割合 60% → √0.6 ≒ 0.775。1920x1080 のキャンバスなら最大 1487x837(面積はキャンバスの 60%)
+ *
+ * 小数点以下は丸めずに返す。呼び出し元も倍率を丸めずに使う(丸めると、最大サイズを 1 ピクセル超えることがあるため)。
+ * 画面やログに出すピクセル数だけ、四捨五入して整数にする。
+ *
+ * @param percent 最大サイズの割合(%)。
+ * @return キャンバスの幅と高さにかける割合(0〜1)。
+ *
+ * @note 呼び出し元: image-display.cpp の apply_display_size()(表示のたび)、settings-dialog.cpp の update_pixel_label()(設定画面のピクセル数の表示)。
+ * @note スレッド: どこからでもよい(計算だけ)。
+ */
+double max_size_side_ratio(int percent);
 
 /**
  * @brief 今の設定値を返す。
@@ -91,7 +132,7 @@ void settings_load();
  * @return 保存できたら true。
  * @retval false 保存に失敗した(理由は OBS のログに出る)。
  *
- * @note 呼び出し元: settings-dialog.cpp(「OK」を押したとき)。
+ * @note 呼び出し元: settings-dialog.cpp(「OK」か「適用」を押したとき)。
  * @note スレッド: UI スレッドから呼ぶこと。
  */
 bool settings_save(const PluginSettings &settings);

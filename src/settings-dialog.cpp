@@ -8,7 +8,11 @@
  * @details
  * Qt のウィジェットを組み合わせて作る(.ui ファイルや Q_OBJECT は使わない。項目が少ないため)。
  * 表示する文字列はすべて data/locale の ini から読む。
+ * 項目は「一般」「表示履歴」「ソース」の 3 つのタブに分ける。
+ * 「ソース」のタブは設定の項目ではなく、プラグインの画像ソースの一覧と削除のボタン(make_sources_page())。
+ * 一覧はタブを開いたときと「更新」を押したときだけ読み込み、削除はその場で行う(OK や適用を待たない)。
  * 「OK」「適用」で settings_save()(settings.cpp)を呼び、変更は次に画像を表示したときから反映される。
+ * 「表示履歴」のタブの「保存フォルダを開く」(open_image_folder())と「表示履歴を全て削除」は、OK や適用を待たずにその場で動く。
  * 画面の一番下に、バージョンと、マニュアル・不具合・ご要望のフォームへのリンクを表示する(make_about_label())。
  * 開いたまま OBS を操作できる画面(モードレス)で、同時に開くのは 1 つだけ。
  *
@@ -16,6 +20,7 @@
  */
 
 #include "settings-dialog.hpp"
+#include "clipboard-capture.hpp"
 #include "settings.hpp"
 
 #include <obs-frontend-api.h>
@@ -23,12 +28,18 @@
 #include <plugin-support.h>
 
 #include <QCheckBox>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QDateTime>
+#include <QTime>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPalette>
 #include <QPointer>
 #include <QPushButton>
@@ -36,11 +47,16 @@
 #include <QStringList>
 #include <QStyle>
 #include <QSysInfo>
+#include <QTabWidget>
+#include <QTableWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <initializer_list>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -65,10 +81,46 @@ constexpr int FIELD_NOTE_SPACING = 4;
 constexpr int ROW_SPACING = 16;
 
 /**
- * @brief まとまりどうし(2 つの枠・枠の外の案内・バージョンとリンク・ボタン)の間に足す余白(ピクセル)。
+ * @brief まとまりどうし(タブ・枠・タブの外の案内・バージョンとリンク・ボタン)の間に足す余白(ピクセル)。
  * @details 部品どうしの余白(BASE_SPACING)に足すので、間は合わせて 16px になる。
  */
 constexpr int SECTION_SPACING = 8;
+
+/**
+ * @brief タブの中の縁の余白(ピクセル)。
+ * @details タブの枠の線があるので、画面の縁(DIALOG_MARGIN)より詰める。画面が縦に伸びすぎないようにするため。
+ */
+constexpr int TAB_MARGIN = 8;
+
+/// @brief 「一般」のタブの番号。既定値のボタンで、どのタブの値を戻すかを決めるため。
+constexpr int GENERAL_TAB_INDEX = 0;
+
+/// @brief 「表示履歴」のタブの番号。
+constexpr int HISTORY_TAB_INDEX = 1;
+
+/// @brief 「ソース」のタブの番号。開いたときに一覧を読み込むためと、既定値のボタンを押せなくするため。
+constexpr int SOURCES_TAB_INDEX = 2;
+
+/// @brief 「ソース」のタブの一覧の objectName。読み直すときに findChild() で探すため。
+constexpr const char *SOURCES_TABLE_NAME = "sourcesTable";
+
+/// @brief 「ソース」のタブの、画像ソースがないときの案内の objectName。
+constexpr const char *SOURCES_EMPTY_NAME = "sourcesEmpty";
+
+/// @brief 「ソース」のタブの、一覧を読み込んだ時刻の objectName。
+constexpr const char *SOURCES_UPDATED_NAME = "sourcesUpdated";
+
+/// @brief 「ソース」のタブの「全て削除」のボタンの objectName。
+constexpr const char *SOURCES_REMOVE_ALL_NAME = "sourcesRemoveAll";
+
+/// @brief 「ソース」のタブの一覧の列。
+enum SourcesColumn { COLUMN_SOURCE = 0, COLUMN_SCENES, COLUMN_LAST_SHOWN, COLUMN_REMOVE, COLUMN_COUNT };
+
+/// @brief 一覧の文字の列の、文字の幅に足す余白(ピクセル)。セルの左右の余白の分。
+constexpr int COLUMN_PADDING = 16;
+
+/// @brief 一覧の削除の列の幅(ピクセル)。
+constexpr int ICON_COLUMN_WIDTH = 32;
 
 /// @brief 割合の入力欄の objectName。開き直したときに findChild() で探すため。
 constexpr const char *PERCENT_SPIN_NAME = "maxSizePercent";
@@ -289,10 +341,11 @@ QWidget *make_row(std::initializer_list<QWidget *> widgets)
 }
 
 /**
- * @brief 割合を指定したときの大きさ(ピクセル)を、割合の横のラベルに表示する。
+ * @brief 割合を指定したときの最大の大きさ(ピクセル)を、割合の横のラベルに表示する。
  *
  * @details
- * 例: キャンバスが 1920x1080 で 60% → 「(1152 × 648 px)」。
+ * 割合はキャンバスの面積に対する割合で、幅と高さにはそれぞれ √(割合) をかける(max_size_side_ratio())。
+ * 例: キャンバスが 1920x1080 で 60% → 「(1487 × 837 px)」。ピクセル数は四捨五入して整数にする。
  * キャンバスの大きさは開くたび・割合を変えるたびに取り直す(画面を開いたまま OBS の解像度を変えることがあるため)。
  * キャンバスの大きさが取れないときは、ラベルを隠す(間違った数字を出さないため)。
  *
@@ -311,11 +364,50 @@ void update_pixel_label(QDialog *dialog)
 		return;
 	}
 
-	const double ratio = spin->value() / 100.0;
+	const double ratio = max_size_side_ratio(spin->value());
 	const int width = static_cast<int>(ovi.base_width * ratio + 0.5);
 	const int height = static_cast<int>(ovi.base_height * ratio + 0.5);
 	label->setText(text("Settings.MaxSize.Pixels").arg(width).arg(height));
 	label->show();
+}
+
+/**
+ * @brief 画像の保存フォルダを、OS のファイルの画面(Windows ではエクスプローラー)で開く。
+ *
+ * @details
+ * 設定フォルダではなく、その中の images フォルダを直接開く(設定ファイルを目立たせないため)。
+ * まだ 1 枚も保存していないとフォルダがないので、作ってから開く。
+ * 開けなかったときは、ログに警告を出すだけにする(設定画面の操作は続けられるため)。
+ *
+ * @note 呼び出し元: 「表示履歴」のタブの「保存フォルダを開く」ボタン。
+ */
+void open_image_folder()
+{
+	const QString folder = QString::fromUtf8(saved_images_folder().c_str());
+	if (folder.isEmpty() || !QDir().mkpath(folder)) {
+		obs_log(LOG_WARNING, "settings: cannot create image folder %s", folder.toUtf8().constData());
+		return;
+	}
+	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(folder))) {
+		obs_log(LOG_WARNING, "settings: cannot open image folder %s", folder.toUtf8().constData());
+		return;
+	}
+	obs_log(LOG_INFO, "settings: opened image folder %s", folder.toUtf8().constData());
+}
+
+/**
+ * @brief タブの中身を載せるページを作る。
+ *
+ * @param[out] layout ページの中のレイアウト。枠や案内は addWidget() で足す。
+ * @return 作ったページ(タブに追加すると、ダイアログが解放する)。
+ */
+QWidget *make_tab_page(QVBoxLayout *&layout)
+{
+	auto *page = new QWidget();
+	layout = new QVBoxLayout(page);
+	layout->setContentsMargins(TAB_MARGIN, TAB_MARGIN, TAB_MARGIN, TAB_MARGIN);
+	layout->setSpacing(BASE_SPACING);
+	return page;
 }
 
 /**
@@ -333,17 +425,38 @@ struct SettingsWidgets {
 	QCheckBox *always_on_top = nullptr;
 	/// @brief スタジオモードでもすぐに配信画面に表示する。
 	QCheckBox *studio_mode_show_on_program = nullptr;
+	/// @brief 上限枚数(「表示履歴」のタブ)。
+	QSpinBox *max_saved_images = nullptr;
 
 	/**
-	 * @brief 設定値を各項目に表示する。
+	 * @brief 設定値を「一般」のタブの各項目に表示する。
 	 * @param settings 表示する設定値。
 	 */
-	void show_values(const PluginSettings &settings) const
+	void show_general_values(const PluginSettings &settings) const
 	{
 		display_seconds->setValue(settings.display_seconds);
 		max_size_percent->setValue(settings.max_size_percent);
 		always_on_top->setChecked(settings.always_on_top);
 		studio_mode_show_on_program->setChecked(settings.studio_mode_show_on_program);
+	}
+
+	/**
+	 * @brief 設定値を「表示履歴」のタブの各項目に表示する。
+	 * @param settings 表示する設定値。
+	 */
+	void show_history_values(const PluginSettings &settings) const
+	{
+		max_saved_images->setValue(settings.max_saved_images);
+	}
+
+	/**
+	 * @brief 設定値を、すべてのタブの各項目に表示する。
+	 * @param settings 表示する設定値。
+	 */
+	void show_values(const PluginSettings &settings) const
+	{
+		show_general_values(settings);
+		show_history_values(settings);
 	}
 
 	/**
@@ -357,6 +470,7 @@ struct SettingsWidgets {
 		settings.max_size_percent = max_size_percent->value();
 		settings.always_on_top = always_on_top->isChecked();
 		settings.studio_mode_show_on_program = studio_mode_show_on_program->isChecked();
+		settings.max_saved_images = max_saved_images->value();
 		return settings;
 	}
 };
@@ -367,6 +481,232 @@ struct SettingsWidgets {
  * @details 2 つ目の画面を開かないようにするためと、OBS の終了時に閉じるために持っておく。
  */
 QPointer<QDialog> settings_dialog;
+
+/// @brief 設定画面から頼む処理(settings_dialog_register() で登録する)。
+SettingsDialogCallbacks dialog_callbacks;
+
+/**
+ * @brief 「ソース」のタブに出す、シーンの名前。別キャンバスのシーンには、キャンバスの名前を添える。
+ *
+ * @param scene  シーンの名前(UTF-8)。
+ * @param canvas キャンバスの名前(UTF-8)。メインのキャンバスなら空。
+ * @return 表示する名前。
+ */
+QString scene_label(const std::string &scene, const std::string &canvas)
+{
+	if (canvas.empty())
+		return QString::fromStdString(scene);
+	return text("Settings.Sources.SceneWithCanvas")
+		.arg(QString::fromStdString(scene), QString::fromStdString(canvas));
+}
+
+std::vector<ClipboardSourceInfo> refresh_sources(QWidget *page);
+
+/**
+ * @brief 画像ソースを削除し、一覧を読み直す。
+ *
+ * @details
+ * 消したソースを OBS が片付けるのは、OBS の画面が削除の通知を処理し終えた後になる。
+ * すぐに読み直すと消したソースが残って見えるので、読み直しは UI スレッドの処理の列の後ろに並べる。
+ *
+ * @param page  「ソース」のタブのページ。
+ * @param names 削除するソースの名前。
+ */
+void remove_sources_and_refresh(QWidget *page, const std::vector<std::string> &names)
+{
+	if (!dialog_callbacks.remove_sources || names.empty())
+		return;
+	dialog_callbacks.remove_sources(names);
+	QPointer<QWidget> page_ref(page);
+	QMetaObject::invokeMethod(
+		page,
+		[page_ref]() {
+			if (page_ref)
+				refresh_sources(page_ref);
+		},
+		Qt::QueuedConnection);
+}
+
+/**
+ * @brief 削除の確認の画面を出す。題は OBS のソース一覧の削除の確認と同じ「削除の確認」。
+ * @details 設定画面の削除の確認(「ソース」のタブの削除・「表示履歴を全て削除」)は、すべてこれで出し、題をそろえる。
+ *          既定のボタンはキャンセル(押し間違えたときの影響が大きいため)。
+ *
+ * @param parent  画面の親。
+ * @param message 確認の文。
+ * @return OK を押したら true。
+ */
+bool confirm_remove(QWidget *parent, const QString &message)
+{
+	const auto answer = QMessageBox::question(parent, text("Settings.ConfirmRemove.Title"), message,
+						  QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel);
+	return answer == QMessageBox::Ok;
+}
+
+/**
+ * @brief 「ソース」のタブの一覧を、今の画像ソースで作り直す。
+ *
+ * @details
+ * - ソース: 名前。シーン: 置かれているシーン(入りきらなければ「…」で省略し、マウスを乗せると改行区切りで全部出す)
+ * - 最終表示: プラグインがそのソースに最後に表示した日付(ソースのプライベート設定に記録したもの)。記録がなければ空欄
+ * - 削除: OBS のソース一覧と同じごみ箱のアイコンのボタン(セルの上下左右の中央)。テーマにアイコンがなければ記号で代わりにする
+ * 画像ソースが 1 つもなければ、一覧の代わりに案内を出し、「全て削除」を押せなくする。
+ *
+ * @param page 「ソース」のタブのページ。
+ * @return 一覧に並べた画像ソース。
+ */
+std::vector<ClipboardSourceInfo> refresh_sources(QWidget *page)
+{
+	auto *table = page->findChild<QTableWidget *>(SOURCES_TABLE_NAME);
+	auto *empty = page->findChild<QLabel *>(SOURCES_EMPTY_NAME);
+	auto *remove_all = page->findChild<QPushButton *>(SOURCES_REMOVE_ALL_NAME);
+	if (!table || !empty || !remove_all)
+		return {};
+
+	const std::vector<ClipboardSourceInfo> sources =
+		dialog_callbacks.list_sources ? dialog_callbacks.list_sources() : std::vector<ClipboardSourceInfo>();
+
+	table->setRowCount(0);
+	table->setRowCount(static_cast<int>(sources.size()));
+	QPointer<QWidget> page_ref(page);
+	for (int row = 0; row < static_cast<int>(sources.size()); row++) {
+		const ClipboardSourceInfo &info = sources[static_cast<size_t>(row)];
+		const QString name = QString::fromStdString(info.name);
+		table->setItem(row, COLUMN_SOURCE, new QTableWidgetItem(name));
+
+		QStringList scenes;
+		for (size_t i = 0; i < info.scenes.size(); i++)
+			scenes << scene_label(info.scenes[i],
+					      i < info.canvases.size() ? info.canvases[i] : std::string());
+		auto *scenes_item = new QTableWidgetItem(scenes.join(text("Settings.Sources.SceneSeparator")));
+		scenes_item->setToolTip(scenes.join(QStringLiteral("\n")));
+		table->setItem(row, COLUMN_SCENES, scenes_item);
+
+		const QString date =
+			info.last_shown > 0
+				? QDateTime::fromSecsSinceEpoch(info.last_shown).toString(QStringLiteral("yyyy-MM-dd"))
+				: QString();
+		table->setItem(row, COLUMN_LAST_SHOWN, new QTableWidgetItem(date));
+
+		/*
+		 * OBS のソース一覧のごみ箱と同じクラスを付け、テーマのアイコンを借りる。
+		 * セルの上下左右の中央に置くため、余白のないレイアウトで包んでからセルに入れる
+		 */
+		auto *trash = new QPushButton();
+		trash->setProperty("class", QStringLiteral("icon-trash"));
+		trash->setFlat(true);
+		trash->setFocusPolicy(Qt::NoFocus);
+		trash->setToolTip(text("Settings.Sources.Remove"));
+		auto *trash_cell = new QWidget();
+		auto *trash_layout = new QHBoxLayout(trash_cell);
+		trash_layout->setContentsMargins(0, 0, 0, 0);
+		trash_layout->addWidget(trash, 0, Qt::AlignCenter);
+		table->setCellWidget(row, COLUMN_REMOVE, trash_cell);
+		trash->ensurePolished();
+		if (trash->icon().isNull())
+			trash->setText(QStringLiteral("\u2715"));
+		QObject::connect(trash, &QPushButton::clicked, page, [page_ref, name]() {
+			if (!page_ref)
+				return;
+			if (!confirm_remove(page_ref, text("Settings.Sources.Remove.Confirm").arg(name))) {
+				obs_log(LOG_INFO, "settings: remove source canceled");
+				return;
+			}
+			remove_sources_and_refresh(page_ref, {name.toStdString()});
+		});
+	}
+
+	if (auto *updated = page->findChild<QLabel *>(SOURCES_UPDATED_NAME))
+		updated->setText(text("Settings.Sources.UpdatedAt")
+					 .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))));
+
+	table->setVisible(!sources.empty());
+	empty->setVisible(sources.empty());
+	remove_all->setEnabled(!sources.empty());
+	obs_log(LOG_INFO, "settings: listed %d source(s)", static_cast<int>(sources.size()));
+	return sources;
+}
+
+/**
+ * @brief 「ソース」のタブのページを作る。中身(一覧)は refresh_sources() で入れる。
+ *
+ * @details
+ * 設定の項目ではないので、枠は使わず、一覧をタブいっぱいに出す。設定画面の横幅を広げないよう、
+ * ソース名・最終表示・削除の列は中身に合う幅で固定し、残りの幅をシーンの列に回す。
+ * 一覧の下に、左に「更新」、右に「全て削除」を置く。
+ *
+ * @return 作ったページ(タブに追加すると、ダイアログが解放する)。
+ */
+QWidget *make_sources_page()
+{
+	QVBoxLayout *layout = nullptr;
+	QWidget *page = make_tab_page(layout);
+
+	auto *table = new QTableWidget(0, COLUMN_COUNT);
+	table->setObjectName(SOURCES_TABLE_NAME);
+	table->setHorizontalHeaderLabels({text("Settings.Sources.Column.Source"),
+					  text("Settings.Sources.Column.Scenes"),
+					  text("Settings.Sources.Column.LastShown"), QString()});
+	table->verticalHeader()->hide();
+	table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+	table->setSelectionMode(QAbstractItemView::NoSelection);
+	table->setFocusPolicy(Qt::NoFocus);
+	table->setWordWrap(false);
+	table->setTextElideMode(Qt::ElideRight);
+	QHeaderView *header = table->horizontalHeader();
+	const QFontMetrics metrics = table->fontMetrics();
+	header->setSectionResizeMode(QHeaderView::Fixed);
+	header->setSectionResizeMode(COLUMN_SCENES, QHeaderView::Stretch);
+	table->setColumnWidth(COLUMN_SOURCE,
+			      metrics.horizontalAdvance(QStringLiteral("Clipboard Image 99")) + COLUMN_PADDING);
+	table->setColumnWidth(COLUMN_LAST_SHOWN,
+			      std::max(metrics.horizontalAdvance(QStringLiteral("2026-11-22")),
+				       metrics.horizontalAdvance(text("Settings.Sources.Column.LastShown"))) +
+				      COLUMN_PADDING);
+	table->setColumnWidth(COLUMN_REMOVE, ICON_COLUMN_WIDTH);
+	layout->addWidget(table, 1);
+
+	auto *empty = new QLabel(text("Settings.Sources.Empty"));
+	empty->setObjectName(SOURCES_EMPTY_NAME);
+	empty->setAlignment(Qt::AlignCenter);
+	make_muted(empty);
+	empty->hide();
+	layout->addWidget(empty, 1);
+
+	auto *refresh = new QPushButton(text("Settings.Sources.Refresh"));
+	auto *remove_all = new QPushButton(text("Settings.Sources.RemoveAll"));
+	remove_all->setObjectName(SOURCES_REMOVE_ALL_NAME);
+	auto *buttons = new QHBoxLayout();
+	buttons->addWidget(refresh);
+	/* 一覧を読み込んだ時刻。開いたままの間に OBS でソースが変わっても、いつの一覧かが分かるように */
+	auto *updated = new QLabel();
+	updated->setObjectName(SOURCES_UPDATED_NAME);
+	make_muted(updated);
+	buttons->addWidget(updated);
+	buttons->addStretch();
+	buttons->addWidget(remove_all);
+	layout->addLayout(buttons);
+
+	QObject::connect(refresh, &QPushButton::clicked, page, [page]() { refresh_sources(page); });
+	QObject::connect(remove_all, &QPushButton::clicked, page, [page]() {
+		/*
+		 * 消すのは、押した時点のプラグインの画像ソースすべて。先に一覧を読み直し、
+		 * 確認の画面に出す数と、見えている一覧の行の数を合わせる
+		 */
+		std::vector<std::string> names;
+		for (const ClipboardSourceInfo &info : refresh_sources(page))
+			names.push_back(info.name);
+		if (names.empty())
+			return;
+		if (!confirm_remove(page,
+				    text("Settings.Sources.RemoveAll.Confirm").arg(static_cast<int>(names.size())))) {
+			obs_log(LOG_INFO, "settings: remove all sources canceled");
+			return;
+		}
+		remove_sources_and_refresh(page, names);
+	});
+	return page;
+}
 
 } // namespace
 
@@ -402,15 +742,24 @@ void open_settings_dialog()
 
 	/*
 	 * 並びは OBS の設定画面に合わせる: 見出し付きの枠の中に、左の列に項目名(右揃え)、
-	 * 右の列に入力欄とその説明文(薄い文字)。チェックボックスは項目名の列を空けて右の列に置く。
-	 * 枠は役割で 2 つに分ける: 画像がいつ表示され、いつ非表示になるか(表示時間・スタジオモードでの表示)と、
-	 * 表示するたびに自動で行うこと(大きさ・重なり順)
+	 * 右の列に入力欄とその説明文(薄い文字)。チェックボックスとボタンは項目名の列を空けて右の列に置く。
+	 * 項目はタブで 2 つに分ける。項目を足しても画面が縦に伸びないようにするため:
+	 * - 「一般」: 画像の表示に関わる設定。枠は役割で 2 つに分ける: 画像がいつ表示され、いつ非表示になるか
+	 *   (表示時間・スタジオモードでの表示)と、表示するたびに自動で行うこと(大きさ・重なり順)
+	 * - 「表示履歴」: 表示履歴のドックに並ぶ、保存した画像に関わること
+	 * 設定画面は、いつも「一般」のタブで開く(前に開いていたタブは覚えない)
 	 */
 	auto *layout = new QVBoxLayout(dialog);
 	layout->setContentsMargins(DIALOG_MARGIN, DIALOG_MARGIN, DIALOG_MARGIN, DIALOG_MARGIN);
 	layout->setSpacing(BASE_SPACING);
+	auto *tabs = new QTabWidget();
+	layout->addWidget(tabs);
 	SettingsWidgets widgets;
 	QFormLayout *form = nullptr;
+
+	/* ---- 「一般」のタブ ---- */
+	QVBoxLayout *general = nullptr;
+	tabs->addTab(make_tab_page(general), text("Settings.Tab.General"));
 	QGroupBox *display_group = make_group("Settings.Group.ShowHideTiming", form);
 
 	/* 表示時間: [10 秒] */
@@ -425,12 +774,12 @@ void open_settings_dialog()
 	form->addRow(QString(), make_field(widgets.studio_mode_show_on_program, "Settings.StudioModeShowOnProgram.Note",
 					   checkbox_note_spacing(widgets.studio_mode_show_on_program)));
 
-	layout->addWidget(display_group);
-	layout->addSpacing(SECTION_SPACING);
+	general->addWidget(display_group);
+	general->addSpacing(SECTION_SPACING);
 	QGroupBox *adjust_group = make_group("Settings.Group.AutoAdjust", form);
 
 	/*
-	 * 最大サイズ: [60%] (1152 × 648 px)。オン/オフはない(大きさを自分で決めたい配信者は境界の種類を変える)。
+	 * 最大サイズ: [60%] (1487 × 837 px)。オン/オフはない(大きさを自分で決めたい配信者は境界の種類を変える)。
 	 * ピクセル数は割合を変えるたびに計算し直し、薄い文字で表示する
 	 */
 	widgets.max_size_percent = new QSpinBox();
@@ -450,25 +799,68 @@ void open_settings_dialog()
 	form->addRow(QString(), make_field(widgets.always_on_top, "Settings.AlwaysOnTop.Note",
 					   checkbox_note_spacing(widgets.always_on_top)));
 
-	layout->addWidget(adjust_group);
-	/* 2 つの枠で入力欄の左の位置がそろうように */
-	align_label_widths({display_label, max_size_label});
+	general->addWidget(adjust_group);
+	general->addStretch();
+
+	/* ---- 「表示履歴」のタブ ---- */
+	QVBoxLayout *history = nullptr;
+	tabs->addTab(make_tab_page(history), text("Settings.Tab.History"));
+	QGroupBox *saved_group = make_group("Settings.Group.SavedImages", form);
 
 	/*
-	 * 枠の外の案内: フェードはプラグインの設定ではないこと、反映のタイミング。
-	 * 項目の補足ではなく画面全体への案内なので、薄くせず通常の濃さで表示する
-	 * (薄い文字は、そばに濃い項目名がある枠の中の説明だけに使う)
+	 * 上限枚数: [50 枚]。上限を超えた古い画像は、次に画像を表示したときに自動で削除される。
+	 * 下げても、その場では削除しない(設定の変更は、次に画像を表示したときから反映する)
 	 */
-	layout->addSpacing(SECTION_SPACING);
-	for (const char *key : {"Settings.FadeNote", "Settings.ApplyNote"}) {
-		auto *note = new QLabel(text(key));
-		note->setWordWrap(true);
-		layout->addWidget(note);
-	}
+	widgets.max_saved_images = new QSpinBox();
+	widgets.max_saved_images->setRange(MAX_SAVED_IMAGES_MIN, MAX_SAVED_IMAGES_MAX);
+	widgets.max_saved_images->setSuffix(text("Settings.MaxSavedImages.Suffix"));
+	auto *saved_label = new QLabel(text("Settings.MaxSavedImages"));
+	form->addRow(saved_label, make_field(make_row({widgets.max_saved_images}), "Settings.MaxSavedImages.Note"));
+
+	/* 保存フォルダを開く(ボタンなので項目名の列は空ける。押すとその場で開く) */
+	auto *open_folder = new QPushButton(text("Settings.OpenImageFolder"));
+	QObject::connect(open_folder, &QPushButton::clicked, dialog, []() { open_image_folder(); });
+	/*
+	 * 表示履歴を全て削除。数が多く押し間違えたときの影響が大きいので、確認の画面を出す(confirm_remove()。既定のボタンはキャンセル)。
+	 * 削除はごみ箱に移すだけなので、元に戻せる(確認の文にも、ごみ箱に移すことを書く)。OK と キャンセル は OBS の言語に合わせて Qt が表示する
+	 */
+	auto *delete_all = new QPushButton(text("Settings.DeleteAllHistory"));
+	QObject::connect(delete_all, &QPushButton::clicked, dialog, [dialog]() {
+		if (!confirm_remove(dialog, text("Settings.DeleteAllHistory.Confirm"))) {
+			obs_log(LOG_INFO, "settings: delete all history canceled");
+			return;
+		}
+		if (dialog_callbacks.delete_all_history)
+			dialog_callbacks.delete_all_history();
+	});
+	form->addRow(QString(), make_row({open_folder, delete_all}));
+
+	history->addWidget(saved_group);
+	history->addStretch();
+
+	/* ---- 「ソース」のタブ ---- 一覧は、タブを開いたときに読み込む(見えていない間は読み込まない) */
+	QWidget *sources_page = make_sources_page();
+	tabs->addTab(sources_page, text("Settings.Tab.Sources"));
+
+	/* どの枠・タブでも入力欄の左の位置がそろうように */
+	align_label_widths({display_label, max_size_label, saved_label});
+
+	/*
+	 * タブの外の案内: 反映のタイミング。OK を押しても表示中の画像が変わらないのを、不具合と思われないように。
+	 * どのタブの設定にも当てはまるので、タブの外に置き、タブを切り替えても消えないようにする。
+	 * 項目の補足ではなく画面全体への案内なので、薄くせず通常の濃さで表示する
+	 * (薄い文字は、そばに濃い項目名がある枠の中の説明だけに使う)。
+	 * タブのすぐ下に詰めて置く(タブの中にも縁の余白があり、離すと間が空きすぎるため)。
+	 * フェードの変え方の案内は、プラグインの設定ではなく OBS の操作なので、マニュアルだけに書く
+	 */
+	auto *apply_note = new QLabel(text("Settings.ApplyNote"));
+	apply_note->setWordWrap(true);
+	layout->addWidget(apply_note);
 
 	/*
 	 * OK: 保存して閉じる / キャンセル: 保存せずに閉じる / 適用: 保存して開いたまま /
-	 * 既定値: 画面上の値だけ既定値に戻す(OK か適用を押すまで保存しない)。並びは OBS の設定画面に合わせる
+	 * 既定値: 画面上の値だけ既定値に戻す(OK か適用を押すまで保存しない)。並びは OBS の設定画面に合わせる。
+	 * 既定値は OBS の設定画面と同じく、開いているタブの値だけを戻す
 	 */
 	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply |
 					     QDialogButtonBox::RestoreDefaults);
@@ -477,7 +869,7 @@ void open_settings_dialog()
 	buttons->button(QDialogButtonBox::Cancel)->setText(text("Settings.Cancel"));
 	buttons->button(QDialogButtonBox::Apply)->setText(text("Settings.Apply"));
 	buttons->button(QDialogButtonBox::RestoreDefaults)->setText(text("Settings.RestoreDefaults"));
-	/* 画面の一番下(ボタンの上): バージョンとリンク */
+	/* 画面の一番下(ボタンの上): バージョンとリンク。どのタブを開いていても見えるよう、タブの外に置く */
 	layout->addSpacing(SECTION_SPACING);
 	layout->addWidget(make_about_label());
 
@@ -495,13 +887,35 @@ void open_settings_dialog()
 	QObject::connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, dialog,
 			 [widgets]() { settings_save(widgets.values()); });
 	QObject::connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, dialog,
-			 [widgets]() { widgets.show_values(PluginSettings()); });
+			 [widgets, tabs]() {
+				 if (tabs->currentIndex() == GENERAL_TAB_INDEX)
+					 widgets.show_general_values(PluginSettings());
+				 else if (tabs->currentIndex() == HISTORY_TAB_INDEX)
+					 widgets.show_history_values(PluginSettings());
+			 });
+
+	/* 「ソース」のタブは設定の項目がないので、既定値のボタンを押せなくする。開いたときに一覧を読み込む */
+	QPushButton *restore = buttons->button(QDialogButtonBox::RestoreDefaults);
+	QObject::connect(tabs, &QTabWidget::currentChanged, dialog, [restore, sources_page](int index) {
+		restore->setEnabled(index != SOURCES_TAB_INDEX);
+		if (index == SOURCES_TAB_INDEX)
+			refresh_sources(sources_page);
+	});
 
 	widgets.show_values(settings_get());
 	update_pixel_label(dialog);
 
 	dialog->show();
 	obs_log(LOG_INFO, "settings dialog opened");
+}
+
+/**
+ * @brief 設定画面から頼む処理を登録する。
+ * @details 仕様の詳細は settings-dialog.hpp の宣言側を参照。
+ */
+void settings_dialog_register(SettingsDialogCallbacks callbacks)
+{
+	dialog_callbacks = std::move(callbacks);
 }
 
 /**

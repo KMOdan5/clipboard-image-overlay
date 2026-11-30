@@ -12,15 +12,16 @@
  *                                                 └→ request_thumbnail()  まだないサムネイルを裏で作る
  *   ドックの大きさの変化 ─→ update_layout()  1 行の枚数とサムネイルの大きさを決め直す
  *   サムネイルをクリック ─→ callbacks_.show(path)  表示は plugin-main.cpp が行う
- *   右クリック ─→ show_context_menu()  「表示」「設定...」「削除」(処理は plugin-main.cpp が行う)
+ *   右クリック ─→ show_context_menu()  「表示」「追加して表示」「設定...」「削除」など(処理は plugin-main.cpp が行う)
  *   一定時間ごと(ドックが見えている間)─→ update_current()  今の画像のカードを目立たせる
  *   ドックが見えるようになった ─→ showEvent()  見えていない間の変化に追いつく
  *   画像を表示できなかった(notice.cpp)─→ show_notice()  一覧の上端に重ねて理由を出す。10 秒かクリックで消える
+ *   画像ファイルをドラッグ&ドロップ ─→ dropEvent() ─→ callbacks_.drop(paths)  保存・表示は plugin-main.cpp が行う
  * @endcode
  *
  * 一覧の読み込み・サムネイルの作成・今の画像の問い合わせは、ドックが見えている間だけ行う。
  *
- * 並べ方: 保存している画像(最大 50 枚)を新しい順に並べ、多いときは縦にスクロールする。
+ * 並べ方: 保存している画像(プラグインが付けた名前のものすべて)を新しい順に並べ、多いときは縦にスクロールする。
  * 1 行の枚数はドックの幅から決め、サムネイルは THUMB_MIN_WIDTH〜THUMB_MAX_WIDTH の間で、
  * ドックの幅をすき間なく埋める大きさにする。ドックを広げると大きく見え、狭めると 1 行の枚数が減る。
  * 1 枚ごとに枠付きのカードに載せ(ThumbnailDelegate)、マウスを乗せると色を変えてクリックできることを示す。
@@ -31,7 +32,7 @@
  * 表示する文字列はすべて data/locale の ini から読む。
  *
  * 関連ファイル:
- * - clipboard-capture.cpp … 保存フォルダと、表示履歴の一覧(list_saved_images()。最大 50 枚)
+ * - clipboard-capture.cpp … 保存フォルダと、表示履歴の一覧(list_saved_images())
  * - plugin-main.cpp … ドックの登録と、クリックされた画像の表示
  * - notice.cpp … 画像を表示できなかった理由を、このドックに出すよう頼む
  *
@@ -50,29 +51,37 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QEvent>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QFrame>
 #include <QHash>
+#include <QHideEvent>
 #include <QIcon>
 #include <QImage>
 #include <QImageReader>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
+#include <QMimeData>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QPointer>
+#include <QResizeEvent>
 #include <QScrollBar>
 #include <QSet>
-#include <QHideEvent>
-#include <QResizeEvent>
 #include <QShowEvent>
 #include <QStyle>
 #include <QStyleOption>
 #include <QStyledItemDelegate>
 #include <QThreadPool>
 #include <QTimer>
+#include <QToolTip>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -126,11 +135,30 @@ constexpr int PATH_ROLE = Qt::UserRole;
 constexpr int CURRENT_ROLE = Qt::UserRole + 1;
 
 /**
+ * @brief 一覧の項目に、自動非表示の状態(AutoHideState を int にしたもの)を持たせるときの役割番号。
+ * @details 今の画像の項目だけに持たせる。ほかの項目は Hidden(帯を出さない)。
+ */
+constexpr int STATE_ROLE = Qt::UserRole + 2;
+
+/// @brief 一覧の項目に、自動で非表示になるまでの残り秒数(int)を持たせるときの役割番号。今の画像の項目だけに持たせる。
+constexpr int SECONDS_ROLE = Qt::UserRole + 3;
+
+/// @brief 今の画像のカードの帯の、文字の上下と左の余白(ピクセル)。
+constexpr int BAND_PADDING = 4;
+
+/// @brief 今の画像のカードの帯の背景の濃さ(0〜255)。どんな画像の上でも白い文字が読めるよう、黒を半分より濃く重ねる。
+constexpr int BAND_BACKGROUND_ALPHA = 166;
+
+/// @brief 非表示のボタン(✕)の背景の濃さ(0〜255)。帯の上で押せる場所だと分かるよう、白を薄く重ねる。
+constexpr int CLOSE_BACKGROUND_ALPHA = 48;
+
+/**
  * @brief 今の画像を問い合わせる間隔(ミリ秒)。
  * @details 今の画像は、ホットキー・ドック・メニューのほか、配信者が OBS でソースのプロパティから画像を変えたときにも変わる。
  *          経路ごとに知らせを受けると漏れが出やすいため、ドックの側から定期的に問い合わせる。
- *          問い合わせはソースの設定を 1 つ読むだけで軽く、ドックが見えている間しか行わない。
- *          間隔は、クリックしてから枠が移るまでの遅れが気にならない長さにする。
+ *          自動非表示の状態(残り秒数・一時停止中か)も同じ間隔で問い合わせる。
+ *          どちらもソースの設定とシーンのアイテムを読むだけで軽く、ドックが見えている間しか行わない。
+ *          間隔は、クリックしてから枠が移るまでの遅れと、残り秒数の表示の遅れが気にならない長さにする。
  */
 constexpr int CURRENT_POLL_MS = 250;
 
@@ -158,6 +186,51 @@ constexpr QColor NOTICE_ACCENT(255, 170, 0);
 
 /// @brief お知らせの帯の背景で、橙色を混ぜる割合(0〜100)。残りはテーマの背景色。
 constexpr int NOTICE_TINT_PERCENT = 25;
+
+/// @brief ドラッグ中にドックの縁を囲む枠の太さ(ピクセル)。
+constexpr int DROP_BORDER_WIDTH = 2;
+
+/// @brief 画像がないときの案内の文字の大きさ(ふだんの文字に対する倍率)。何が並ぶ場所かを目立たせるため。
+constexpr qreal EMPTY_TITLE_SCALE = 1.25;
+
+/**
+ * @brief 画像がないときの案内の下に出すアイコンの画像(data フォルダからの相対パス)。
+ * @details 白一色・背景が透明の画像(余白なし)。表示するときに、テーマの薄い文字の色に塗り直す(update_empty_icon())。
+ */
+constexpr const char *EMPTY_ICON_FILE = "images/empty-history.png";
+
+/// @brief 画像がないときのアイコンの幅(ピクセル)。サムネイル 1 枚分(一番小さいときの幅)にする。高さは絵の縦横比に合わせる。
+constexpr int EMPTY_ICON_WIDTH = THUMB_MIN_WIDTH;
+
+/**
+ * @brief 画像がないときの案内の文とアイコンの間に足す余白(ピクセル)。
+ * @details レイアウトの標準のすき間だけだと、文とアイコンが近すぎて 1 つの塊に見えるため。
+ */
+constexpr int EMPTY_ICON_SPACING = 16;
+
+/**
+ * @brief ドロップされたデータから、手元のファイルのパスを取り出す。
+ *
+ * @details
+ * エクスプローラーなどからドラッグしたファイルを、ドラッグした順に返す。拡張子では選ばない。
+ * 画像かどうかは、コピーしたファイルを表示するときと同じく、保存の処理がファイルの中身で判断する(plugin-main.cpp)。
+ * ブラウザからのドラッグは画像の URL だけが渡されることが多く、手元のファイルではないので含めない
+ * (プラグインはインターネットに接続しない)。
+ *
+ * @param mime ドロップされたデータ。
+ * @return 手元のファイルのパス。なければ空。
+ */
+QStringList dropped_local_files(const QMimeData *mime)
+{
+	QStringList paths;
+	if (!mime || !mime->hasUrls())
+		return paths;
+	for (const QUrl &url : mime->urls()) {
+		if (url.isLocalFile())
+			paths.append(url.toLocalFile());
+	}
+	return paths;
+}
 
 /**
  * @brief 翻訳した文字列を Qt の文字列で返す。
@@ -221,6 +294,57 @@ QImage make_thumbnail(const QString &path, qreal scale)
 }
 
 /**
+ * @brief 一覧のマス目から、カード(枠を含む)の範囲を求める。
+ * @details 隣のカードと間隔を空けるため、マス目より一回り小さくする。
+ * @param cell 一覧のマス目。
+ * @return カードの範囲。
+ */
+QRectF card_rect(const QRect &cell)
+{
+	return QRectF(cell).adjusted(CARD_GAP / 2.0 + 0.5, CARD_GAP / 2.0 + 0.5, -CARD_GAP / 2.0 - 0.5,
+				     -CARD_GAP / 2.0 - 0.5);
+}
+
+/// @brief 今の画像のカードの帯と、その右端の非表示のボタン(✕)の範囲。
+struct BandRects {
+	/// @brief 帯(カードの枠の内側の下の端)。
+	QRectF band;
+	/// @brief 非表示のボタン(帯の右端の正方形)。
+	QRectF close;
+};
+
+/**
+ * @brief 今の画像のカードの、帯と非表示のボタンの範囲を求める。
+ * @details 描くとき(ThumbnailDelegate)と、クリックした場所を調べるとき(HistoryWidget)で同じ計算を使う。
+ * @param cell    一覧のマス目。
+ * @param metrics 帯の文字のフォントの大きさ。
+ * @return 帯と非表示のボタンの範囲。
+ */
+BandRects band_rects(const QRect &cell, const QFontMetrics &metrics)
+{
+	const QRectF inner = card_rect(cell).adjusted(CURRENT_BORDER_WIDTH, CURRENT_BORDER_WIDTH, -CURRENT_BORDER_WIDTH,
+						      -CURRENT_BORDER_WIDTH);
+	const qreal height = metrics.height() + BAND_PADDING * 2;
+	BandRects rects;
+	rects.band = QRectF(inner.left(), inner.bottom() - height, inner.width(), height);
+	rects.close =
+		QRectF(rects.band.right() - height, rects.band.top(), height, height)
+			.adjusted(BAND_PADDING / 2.0, BAND_PADDING / 2.0, -BAND_PADDING / 2.0, -BAND_PADDING / 2.0);
+	return rects;
+}
+
+/**
+ * @brief 自動で非表示になるまでの残り時間を、帯に出す秒数にする。
+ * @details 切り上げる(残り 0.3 秒なら 1 秒)。「0 秒」と出たまま画像が残って見えないようにするため。
+ * @param remaining_ms 残り時間(ミリ秒)。
+ * @return 秒数(1 以上)。
+ */
+int remaining_seconds(int remaining_ms)
+{
+	return std::max(1, (remaining_ms + 999) / 1000);
+}
+
+/**
  * @brief サムネイルを、枠付きのカードに載せて描く。
  *
  * @details
@@ -235,6 +359,9 @@ QImage make_thumbnail(const QString &path, qreal scale)
  *
  * 色はすべて Qt の配色(OBS のテーマ)から取るので、ダーク・ライトどちらのテーマでも浮かない。
  * 画像はカードの中央に、縦横比を保って描く。サムネイルの作成中は、カードだけを描く。
+ *
+ * 今の画像が表示されている間は、カードの下の端に帯を重ね、自動非表示の状態と非表示のボタン(✕)を描く(paint_band())。
+ * 帯は画像の上に重なるので、テーマの色ではなく、半透明の黒に白い文字で描く(どんな画像の上でも読めるように)。
  */
 class ThumbnailDelegate : public QStyledItemDelegate {
 public:
@@ -245,10 +372,7 @@ public:
 		painter->save();
 		painter->setRenderHint(QPainter::Antialiasing);
 
-		/* 隣のカードと間隔を空けるため、マス目より一回り小さく描く */
-		const QRectF card = QRectF(option.rect)
-					    .adjusted(CARD_GAP / 2.0 + 0.5, CARD_GAP / 2.0 + 0.5, -CARD_GAP / 2.0 - 0.5,
-						      -CARD_GAP / 2.0 - 0.5);
+		const QRectF card = card_rect(option.rect);
 		const bool hovered = option.state & QStyle::State_MouseOver;
 		const bool current = index.data(CURRENT_ROLE).toBool();
 		const QPalette &palette = option.palette;
@@ -279,21 +403,86 @@ public:
 				card.toAlignedRect().adjusted(CARD_PADDING, CARD_PADDING, -CARD_PADDING, -CARD_PADDING);
 			icon.paint(painter, area, Qt::AlignCenter);
 		}
+
+		const auto state = static_cast<AutoHideState>(index.data(STATE_ROLE).toInt());
+		if (current && state != AutoHideState::Hidden)
+			paint_band(painter, option, state, index.data(SECONDS_ROLE).toInt());
 		painter->restore();
+	}
+
+private:
+	/**
+	 * @brief 今の画像のカードの下の端に、自動非表示の状態と非表示のボタン(✕)を描く。
+	 *
+	 * @param painter 描く先。
+	 * @param option  カードの範囲と、文字のフォント。
+	 * @param state   自動非表示の状態(Hidden 以外)。
+	 * @param seconds 残り秒数(Counting のとき)。
+	 */
+	static void paint_band(QPainter *painter, const QStyleOptionViewItem &option, AutoHideState state, int seconds)
+	{
+		const BandRects rects = band_rects(option.rect, option.fontMetrics);
+		const QColor foreground(Qt::white);
+
+		/* 帯の下の角は、カードの角の丸みに合わせて切り取る */
+		QPainterPath clip;
+		clip.addRoundedRect(rects.band.adjusted(0, -CARD_RADIUS, 0, 0), CARD_RADIUS, CARD_RADIUS);
+		painter->save();
+		painter->setClipPath(clip);
+		painter->fillRect(rects.band, QColor(0, 0, 0, BAND_BACKGROUND_ALPHA));
+		painter->restore();
+
+		/* 非表示のボタン: 薄い四角の上に ✕ を線で描く(文字の ✕ はフォントによって形や位置が変わるため) */
+		QColor close_background(Qt::white);
+		close_background.setAlpha(CLOSE_BACKGROUND_ALPHA);
+		painter->setPen(Qt::NoPen);
+		painter->setBrush(close_background);
+		painter->drawRoundedRect(rects.close, CARD_RADIUS / 2.0, CARD_RADIUS / 2.0);
+		const qreal cross = rects.close.height() / 4.0;
+		const QPointF center = rects.close.center();
+		painter->setPen(QPen(foreground, 1.5, Qt::SolidLine, Qt::RoundCap));
+		painter->drawLine(center + QPointF(-cross, -cross), center + QPointF(cross, cross));
+		painter->drawLine(center + QPointF(-cross, cross), center + QPointF(cross, -cross));
+
+		/* 状態の文字: カウント中は残り秒数、一時停止中は一時停止の印と文字 */
+		QRectF text_area = rects.band.adjusted(BAND_PADDING * 2, 0, -rects.close.width() - BAND_PADDING * 2, 0);
+		QString label;
+		if (state == AutoHideState::Counting) {
+			label = text("Dock.Remaining").arg(seconds);
+		} else if (state == AutoHideState::Paused) {
+			/* 一時停止の印(縦棒 2 本)。文字の高さに合わせる */
+			const qreal bar_height = option.fontMetrics.capHeight();
+			const qreal bar_width = std::max(2.0, bar_height / 4.0);
+			const qreal top = text_area.center().y() - bar_height / 2.0;
+			painter->setPen(Qt::NoPen);
+			painter->setBrush(foreground);
+			painter->drawRect(QRectF(text_area.left(), top, bar_width, bar_height));
+			painter->drawRect(QRectF(text_area.left() + bar_width * 2, top, bar_width, bar_height));
+			text_area.setLeft(text_area.left() + bar_width * 3 + BAND_PADDING);
+			label = text("Dock.Paused");
+		}
+		if (!label.isEmpty()) {
+			painter->setPen(foreground);
+			painter->setFont(option.font);
+			painter->drawText(text_area, Qt::AlignLeft | Qt::AlignVCenter,
+					  option.fontMetrics.elidedText(label, Qt::ElideRight,
+									qRound(text_area.width())));
+		}
 	}
 };
 
 /**
- * @brief 履歴ドックの中身(ウィジェット)。
+ * @brief 表示履歴のドックの中身(ウィジェット)。
  *
- * @details サムネイルの一覧と、画像がないときの案内と、画像を表示できなかった理由のお知らせの 3 つの部品からなる。
+ * @details サムネイルの一覧と、画像がないときの案内と、画像を表示できなかった理由のお知らせと、
+ *          ドラッグ中にドックの縁を囲む枠の 4 つの部品からなる。
  *          OBS がドックとして包んで表示する(このウィジェットの持ち主は OBS)。
  */
 class HistoryWidget : public QWidget {
 public:
 	/**
 	 * @brief 部品を作り、保存フォルダの見張りを始める。
-	 * @param callbacks ドックから頼む処理(表示・今の画像の問い合わせ・削除・設定画面)。
+	 * @param callbacks ドックから頼む処理(HistoryDockCallbacks)。
 	 */
 	explicit HistoryWidget(HistoryDockCallbacks callbacks) : callbacks_(std::move(callbacks))
 	{
@@ -317,10 +506,23 @@ public:
 		list_->viewport()->setAttribute(Qt::WA_Hover);
 		list_->viewport()->setCursor(Qt::PointingHandCursor);
 		list_->installEventFilter(this);
+		/* 今の画像のカードの非表示のボタン(✕)は一覧の項目ではなく描いただけなので、押されたかを一覧の中身で調べる */
+		list_->viewport()->installEventFilter(this);
+		/*
+		 * ドラッグ&ドロップは、一覧ではなくこの部品(HistoryWidget)で受ける。一覧が受けると、一覧の中の並べ替えとして扱われ、
+		 * ファイルのドロップを受け付けないため。一覧で受けなければ、Qt は受け付ける親(この部品)に届ける
+		 */
+		list_->setAcceptDrops(false);
+		list_->viewport()->setAcceptDrops(false);
+		setAcceptDrops(true);
 		QObject::connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
 			const QString path = item->data(PATH_ROLE).toString();
 			obs_log(LOG_INFO, "history: clicked %s", path.toUtf8().constData());
-			show_image(path);
+			/* 表示中の今の画像は、表示し直さずに一時停止と再開を切り替える */
+			if (showing_state(path) != AutoHideState::Hidden)
+				toggle_pause();
+			else
+				show_image(path);
 		});
 		/* 右クリックメニュー。一覧の位置は、スクロールする中身(viewport)の座標で届く */
 		list_->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -330,14 +532,57 @@ public:
 					  item ? item->data(PATH_ROLE).toString() : QString());
 		});
 
-		/* 画像がまだないときの案内。ここで右クリックしても、設定画面には行けるようにする */
-		empty_label_ = new QLabel(text("Dock.Empty"), this);
-		empty_label_->setAlignment(Qt::AlignCenter);
-		empty_label_->setWordWrap(true);
-		empty_label_->setContextMenuPolicy(Qt::CustomContextMenu);
-		QObject::connect(empty_label_, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
-			show_context_menu(empty_label_->mapToGlobal(pos), QString());
+		/*
+		 * 画像がまだないときの案内。何が並ぶ場所かを、少し大きい文字で出す。
+		 * 画像の足し方(ドラッグ&ドロップ)は書かない。管理者として起動した OBS では使えず、使えない人のほうが多いと考えられるため。
+		 * ここで右クリックしても、設定画面には行けるようにする(文字の上で右クリックしても、この部品に届く)
+		 */
+		empty_widget_ = new QWidget(this);
+		auto *empty_layout = new QVBoxLayout(empty_widget_);
+		auto *empty_title = new QLabel(text("Dock.Empty"), empty_widget_);
+		empty_title->setAlignment(Qt::AlignCenter);
+		empty_title->setWordWrap(true);
+		/*
+		 * 文字の大きさは、テーマで決まった今の大きさに倍率をかけて、スタイルシートで指定する
+		 * (setFont() はテーマのスタイルシートに上書きされることがあるため)。テーマが px で指定していれば px で合わせる
+		 */
+		const QFont base = empty_title->font();
+		empty_title->setStyleSheet(
+			base.pointSizeF() > 0
+				? QStringLiteral("font-size: %1pt;").arg(base.pointSizeF() * EMPTY_TITLE_SCALE)
+				: QStringLiteral("font-size: %1px;").arg(qRound(base.pixelSize() * EMPTY_TITLE_SCALE)));
+		empty_layout->addStretch();
+		empty_layout->addWidget(empty_title);
+		empty_layout->addSpacing(EMPTY_ICON_SPACING);
+		/*
+		 * 案内の下のアイコン。画像が並ぶ場所であることを絵でも示す(押せるボタンには見えない絵にしている)。
+		 * 画像のファイルが読めなければ、アイコンは出さずに案内の文だけにする
+		 */
+		empty_icon_ = new QLabel(empty_widget_);
+		empty_icon_->setAlignment(Qt::AlignCenter);
+		char *icon_path = obs_module_file(EMPTY_ICON_FILE);
+		if (icon_path)
+			empty_icon_source_.load(QString::fromUtf8(icon_path));
+		bfree(icon_path);
+		if (empty_icon_source_.isNull()) {
+			obs_log(LOG_WARNING, "history: cannot load %s", EMPTY_ICON_FILE);
+			empty_icon_->hide();
+		}
+		update_empty_icon();
+		empty_layout->addWidget(empty_icon_);
+		empty_layout->addStretch();
+		empty_widget_->setContextMenuPolicy(Qt::CustomContextMenu);
+		QObject::connect(empty_widget_, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+			show_context_menu(empty_widget_->mapToGlobal(pos), QString());
 		});
+
+		/*
+		 * ドラッグ中にドックの縁を囲む枠。レイアウトには入れず、全体に重ねて置く(place_drop_frame())。
+		 * マウスの操作は下の部品に通す。色は今の画像の印(ThumbnailDelegate)と同じ、テーマの強調色にする
+		 */
+		drop_frame_ = new QFrame(this);
+		drop_frame_->setAttribute(Qt::WA_TransparentForMouseEvents);
+		drop_frame_->hide();
 
 		/*
 		 * 画像を表示できなかった理由のお知らせ(show_notice())。出ていないときは隠す。
@@ -345,6 +590,8 @@ public:
 		 * 帯のどこをクリックしても消えるようにする(小さな × ボタンより、配信中に素早く押しやすいため)
 		 */
 		notice_label_ = new QLabel(this);
+		/* 文言は ini から読むので、記号が書式(HTML)として解釈されないよう、文字として表示する */
+		notice_label_->setTextFormat(Qt::PlainText);
 		notice_label_->setWordWrap(true);
 		notice_label_->setCursor(Qt::PointingHandCursor);
 		notice_label_->installEventFilter(this);
@@ -356,7 +603,7 @@ public:
 		auto *layout = new QVBoxLayout(this);
 		layout->setContentsMargins(0, 0, 0, 0);
 		layout->addWidget(list_, 1);
-		layout->addWidget(empty_label_, 1);
+		layout->addWidget(empty_widget_, 1);
 		/* 最初は一覧が空(paths_ が空)なので、案内だけを出しておく。refresh() は一覧が変わったときだけ出し分けるため */
 		list_->hide();
 
@@ -454,6 +701,8 @@ protected:
 	void showEvent(QShowEvent *event) override
 	{
 		QWidget::showEvent(event);
+		/* 別の画面(拡大率の違うモニター)に移っていることがあるので、アイコンを作り直す */
+		update_empty_icon();
 		if (stopped_)
 			return;
 		if (needs_refresh_)
@@ -461,16 +710,6 @@ protected:
 		else
 			update_current(true);
 		current_timer_.start();
-	}
-
-	/**
-	 * @brief ドックの大きさが変わったら、お知らせの帯の幅と高さを合わせ直す。
-	 */
-	void resizeEvent(QResizeEvent *event) override
-	{
-		QWidget::resizeEvent(event);
-		if (notice_label_->isVisible())
-			place_notice();
 	}
 
 	/**
@@ -486,7 +725,82 @@ protected:
 	}
 
 	/**
+	 * @brief ドックの大きさが変わったら、お知らせの帯とドラッグ中の枠を、今の大きさに合わせ直す。
+	 */
+	void resizeEvent(QResizeEvent *event) override
+	{
+		QWidget::resizeEvent(event);
+		if (notice_label_->isVisible())
+			place_notice();
+		if (drop_frame_->isVisible())
+			drop_frame_->setGeometry(rect());
+	}
+
+	/**
+	 * @brief OBS のテーマが切り替わったら、アイコンをテーマの色で塗り直す。
+	 */
+	void changeEvent(QEvent *event) override
+	{
+		QWidget::changeEvent(event);
+		if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange)
+			update_empty_icon();
+	}
+
+	/**
+	 * @brief ドラッグがドックに入ってきたら、中身に関係なく受け取り、ドックの縁を枠で囲む。
+	 *
+	 * @details
+	 * 画像ではないものも受け取る。受け取らないと、Qt が親の部品に順に渡し、OBS の画面がファイルをソースとして追加してしまうため。
+	 * 画像として使えないものは、ドロップしたときにお知らせで伝える(受け付けない印のカーソルだけでは、理由が分からないため)。
+	 */
+	void dragEnterEvent(QDragEnterEvent *event) override
+	{
+		event->acceptProposedAction();
+		if (stopped_)
+			return;
+		drop_frame_->setStyleSheet(QStringLiteral("QFrame { border: %1px solid %2; border-radius: 4px; }")
+						   .arg(DROP_BORDER_WIDTH)
+						   .arg(palette().color(QPalette::Highlight).name()));
+		drop_frame_->setGeometry(rect());
+		drop_frame_->show();
+		drop_frame_->raise();
+	}
+
+	/**
+	 * @brief ドラッグ中、受け付け続ける(ドックの中を動かしても、受け付けない印に変わらないように)。
+	 */
+	void dragMoveEvent(QDragMoveEvent *event) override { event->acceptProposedAction(); }
+
+	/**
+	 * @brief ドックの外にドラッグが出たら、縁の枠を消す。
+	 */
+	void dragLeaveEvent(QDragLeaveEvent *event) override
+	{
+		QWidget::dragLeaveEvent(event);
+		drop_frame_->hide();
+	}
+
+	/**
+	 * @brief ドロップされた手元のファイルを、保存のために呼び出し元に渡す。
+	 * @details 手元のファイルがない(ブラウザからの URL や文字など)ときも、空のまま渡す。呼び出し元がお知らせを出すため。
+	 */
+	void dropEvent(QDropEvent *event) override
+	{
+		drop_frame_->hide();
+		event->acceptProposedAction();
+		if (stopped_ || !callbacks_.drop)
+			return;
+		const QStringList paths = dropped_local_files(event->mimeData());
+		obs_log(LOG_INFO, "history: dropped %lld local file(s)", static_cast<long long>(paths.size()));
+		std::vector<std::string> files;
+		for (const QString &path : paths)
+			files.push_back(path.toUtf8().toStdString());
+		callbacks_.drop(files);
+	}
+
+	/**
 	 * @brief 一覧の大きさが変わったら、1 行の枚数とサムネイルの大きさを決め直す。お知らせの帯をクリックしたら消す。
+	 *        今の画像のカードの非表示のボタン(✕)が押されたら、非表示にする。
 	 */
 	bool eventFilter(QObject *watched, QEvent *event) override
 	{
@@ -494,12 +808,39 @@ protected:
 			hide_notice();
 			return true;
 		}
+		if (watched == list_->viewport() && handle_close_button(event))
+			return true;
 		if (watched == list_ && event->type() == QEvent::Resize)
 			update_layout();
 		return QWidget::eventFilter(watched, event);
 	}
 
 private:
+	/**
+	 * @brief 画像がないときのアイコンを、今のテーマの薄い文字の色と、画面の拡大率に合わせて作り直す。
+	 *
+	 * @details
+	 * 元の画像は白一色なので、形(透明度)だけを使い、色はテーマの薄い文字の色(PlaceholderText)で塗る。
+	 * 暗いテーマでも明るいテーマでも、案内の文と同じ調子でなじませるため。
+	 * 高い拡大率の画面でもぼやけないよう、拡大率の分だけ大きく作ってから、画面の大きさに合わせて表示する。
+	 */
+	void update_empty_icon()
+	{
+		if (!empty_icon_ || empty_icon_source_.isNull())
+			return;
+		const qreal scale = devicePixelRatioF();
+		QImage image =
+			empty_icon_source_.scaledToWidth(qRound(EMPTY_ICON_WIDTH * scale), Qt::SmoothTransformation)
+				.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+		QPainter painter(&image);
+		painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+		painter.fillRect(image.rect(), palette().color(QPalette::PlaceholderText));
+		painter.end();
+		QPixmap pixmap = QPixmap::fromImage(image);
+		pixmap.setDevicePixelRatio(scale);
+		empty_icon_->setPixmap(pixmap);
+	}
+
 	/**
 	 * @brief お知らせの帯を、ドックの上端に、左右に NOTICE_MARGIN の余白を空けて置く。
 	 * @details 高さは、今の幅で文言を折り返したときの高さにする。
@@ -526,6 +867,105 @@ private:
 	}
 
 	/**
+	 * @brief 画像が、表示中の今の画像なら、その自動非表示の状態を返す。
+	 *
+	 * @details クリックやメニューの操作を決めるときに使う。定期的な問い合わせの結果(最大 0.25 秒前)ではなく、
+	 *          その場で問い合わせる(非表示になった直後のクリックを、一時停止と取り違えないように)。
+	 *
+	 * @param path 画像ファイルのパス。
+	 * @return 自動非表示の状態。今の画像でない、または表示されていなければ Hidden。
+	 */
+	AutoHideState showing_state(const QString &path) const
+	{
+		if (!callbacks_.current || !callbacks_.status)
+			return AutoHideState::Hidden;
+		const QString current = QString::fromUtf8(callbacks_.current().c_str());
+		if (current.isEmpty() || QFileInfo(current) != QFileInfo(path))
+			return AutoHideState::Hidden;
+		return callbacks_.status().state;
+	}
+
+	/**
+	 * @brief 自動非表示の一時停止と再開を切り替える。
+	 *
+	 * @details 帯の表示は、ホットキーで切り替えたときと同じく、次の定期の問い合わせ(最大 0.25 秒後)で直す。
+	 *          ここで直後に問い合わせると、残り 0 秒から再開したとき、非表示の処理が走る前の「あと 1 秒」が一瞬見えてしまうため
+	 *          (残り 0 秒のタイマーも、非表示の処理は今の処理が終わった後に走る)。
+	 */
+	void toggle_pause()
+	{
+		if (callbacks_.toggle_pause)
+			callbacks_.toggle_pause();
+	}
+
+	/// @brief 画像を非表示にし、帯の表示を次の問い合わせを待たずに消す。
+	void hide_image()
+	{
+		if (callbacks_.hide)
+			callbacks_.hide();
+		update_current();
+	}
+
+	/**
+	 * @brief 一覧の中の位置が、今の画像のカードの非表示のボタン(✕)の上かを調べる。
+	 * @param pos 一覧の中身(viewport)の座標。
+	 * @return ボタンの上なら true。帯が出ていない(画像が表示されていない)ときは false。
+	 */
+	bool is_on_close_button(const QPoint &pos) const
+	{
+		const QListWidgetItem *item = list_->itemAt(pos);
+		if (!item || !item->data(CURRENT_ROLE).toBool() ||
+		    static_cast<AutoHideState>(item->data(STATE_ROLE).toInt()) == AutoHideState::Hidden)
+			return false;
+		return band_rects(list_->visualItemRect(item), list_->fontMetrics()).close.contains(pos);
+	}
+
+	/**
+	 * @brief 非表示のボタン(✕)への操作を処理する。
+	 *
+	 * @details
+	 * ボタンの上で押して離したら非表示にする(押した後にボタンの外で離したら何もしない。ふつうのボタンと同じ)。
+	 * ボタンの上の押す・離すは一覧に渡さない。渡すと、カードのクリック(一時停止)としても扱われるため。
+	 * マウスを乗せたら、ボタンの名前を出す。
+	 *
+	 * @param event 一覧の中身(viewport)に届いたイベント。
+	 * @return ここで処理したら true(一覧には渡さない)。
+	 */
+	bool handle_close_button(QEvent *event)
+	{
+		switch (event->type()) {
+		case QEvent::MouseButtonPress:
+		case QEvent::MouseButtonDblClick: {
+			const auto *mouse = static_cast<QMouseEvent *>(event);
+			if (mouse->button() != Qt::LeftButton || !is_on_close_button(mouse->position().toPoint()))
+				return false;
+			close_pressed_ = true;
+			return true;
+		}
+		case QEvent::MouseButtonRelease: {
+			if (!close_pressed_)
+				return false;
+			close_pressed_ = false;
+			const auto *mouse = static_cast<QMouseEvent *>(event);
+			if (is_on_close_button(mouse->position().toPoint())) {
+				obs_log(LOG_INFO, "history: hide button clicked");
+				hide_image();
+			}
+			return true;
+		}
+		case QEvent::ToolTip: {
+			const auto *help = static_cast<QHelpEvent *>(event);
+			if (!is_on_close_button(help->pos()))
+				return false;
+			QToolTip::showText(help->globalPos(), text("Dock.Menu.Hide"), list_->viewport());
+			return true;
+		}
+		default:
+			return false;
+		}
+	}
+
+	/**
 	 * @brief 右クリックメニューを出す。
 	 *
 	 * @details
@@ -546,13 +986,46 @@ private:
 		if (stopped_)
 			return;
 
-		auto *menu = new QMenu(this);
+		/*
+		 * メニューの持ち主は、この部品ではなく、載っている一番外側のウィンドウ(OBS の画面、切り離したときはドック)にする。
+		 * Qt はメニューを出すとき、持ち主から一番近い、ネイティブウィンドウを持つ部品を親のウィンドウ(transient parent)にする。
+		 * OBS はプラグインのドックを切り離した状態で作るため、組み込んだ後もドックがネイティブウィンドウを持っている。
+		 * この部品を持ち主にするとドックが親のウィンドウに選ばれ、一番外側ではないので Qt が警告を出して指定をやめる。
+		 * OBS 本体も、ドックの中のメニューは一番外側のウィンドウを持ち主にしている。
+		 * 項目を選んだときの処理はこの部品に結び付けるので、この部品がなくなれば呼ばれない
+		 */
+		auto *menu = new QMenu(window());
 		menu->setAttribute(Qt::WA_DeleteOnClose);
-		if (!path.isEmpty()) {
+		const AutoHideState state = path.isEmpty() ? AutoHideState::Hidden : showing_state(path);
+		if (state != AutoHideState::Hidden) {
+			/* 表示中の今の画像: 「表示」の代わりに「非表示」を出し、カウントの状態に合わせて「一時停止」か「再開」を続ける */
+			QAction *hide = menu->addAction(text("Dock.Menu.Hide"));
+			QObject::connect(hide, &QAction::triggered, this, [this]() {
+				obs_log(LOG_INFO, "history: hide from menu");
+				hide_image();
+			});
+			QAction *pause = menu->addAction(
+				text(state == AutoHideState::Paused ? "Dock.Menu.Resume" : "Dock.Menu.Pause"));
+			QObject::connect(pause, &QAction::triggered, this, [this]() {
+				obs_log(LOG_INFO, "history: pause/resume from menu");
+				toggle_pause();
+			});
+		} else if (!path.isEmpty()) {
 			QAction *show = menu->addAction(text("Dock.Menu.Show"));
 			QObject::connect(show, &QAction::triggered, this, [this, path]() {
 				obs_log(LOG_INFO, "history: show from menu %s", path.toUtf8().constData());
 				show_image(path);
+			});
+		}
+		if (!path.isEmpty()) {
+			/* 表示中の今の画像でも出す。同じ画像を、もう 1 つの画像ソースに出す使い方もあるため */
+			QAction *show_new = menu->addAction(text("Dock.Menu.ShowInNewSource"));
+			QObject::connect(show_new, &QAction::triggered, this, [this, path]() {
+				obs_log(LOG_INFO, "history: show in new source from menu %s",
+					path.toUtf8().constData());
+				if (callbacks_.show_new)
+					callbacks_.show_new(path.toUtf8().toStdString());
+				update_current();
 			});
 		}
 		QAction *settings = menu->addAction(text("Menu.Settings"));
@@ -676,7 +1149,7 @@ private:
 
 		const bool empty = paths_.isEmpty();
 		list_->setVisible(!empty);
-		empty_label_->setVisible(empty);
+		empty_widget_->setVisible(empty);
 		if (has_new_image)
 			list_->scrollToTop();
 		else
@@ -687,11 +1160,12 @@ private:
 	}
 
 	/**
-	 * @brief 今の画像を問い合わせ、そのカードに印を付ける(印は ThumbnailDelegate が描く)。
+	 * @brief 今の画像を問い合わせ、そのカードに印を付ける(印は ThumbnailDelegate が描く)。自動非表示の状態も反映する。
 	 *
 	 * @details
-	 * 今の画像が前回と同じなら何もしない(ほとんどの問い合わせはここで終わる)。
+	 * 今の画像が前回と同じなら、印は付け直さない(ほとんどの問い合わせはここで終わる)。
 	 * 変わっていたら、一覧の中から同じファイルを探して印を付け直す。
+	 * どちらの場合も、最後に自動非表示の状態を反映する(update_status())。
 	 * 'Clipboard Image' に設定されたパスと一覧のパスは区切り文字の向きなどが違うことがあるため、
 	 * 文字列ではなくファイルとして比べる。一覧にない画像(掃除で消えた・配信者が別の画像を設定した)なら、どれにも印を付けない。
 	 * ドックが見えていない間は問い合わせない(見えたときに追いつく。showEvent())。
@@ -704,19 +1178,43 @@ private:
 			return;
 
 		const QString current = QString::fromUtf8(callbacks_.current().c_str());
-		if (!force && current == current_raw_)
-			return;
-		current_raw_ = current;
+		if (force || current != current_raw_) {
+			current_raw_ = current;
+			const QFileInfo current_file(current);
+			bool found = false;
+			for (int i = 0; i < list_->count(); i++) {
+				QListWidgetItem *item = list_->item(i);
+				const bool is_current = !found && !current.isEmpty() &&
+							QFileInfo(item->data(PATH_ROLE).toString()) == current_file;
+				found = found || is_current;
+				if (item->data(CURRENT_ROLE).toBool() != is_current)
+					item->setData(CURRENT_ROLE, is_current);
+			}
+		}
+		update_status();
+	}
 
-		const QFileInfo current_file(current);
-		bool found = false;
+	/**
+	 * @brief 自動非表示の状態を問い合わせ、今の画像のカードの帯に反映する。
+	 *
+	 * @details
+	 * 今の画像の問い合わせ(update_current())のたびに呼ぶ。残り秒数は 1 秒ごとに変わるので、毎回問い合わせる。
+	 * 状態と秒数は今の画像の項目だけに持たせ、ほかの項目は Hidden にする。
+	 * 前回と同じなら項目に触らない(描き直しを起こさないため。ほとんどの問い合わせはここで終わる)。
+	 */
+	void update_status()
+	{
+		const AutoHideStatus status = callbacks_.status ? callbacks_.status() : AutoHideStatus();
+		const int seconds = status.state == AutoHideState::Counting ? remaining_seconds(status.remaining_ms)
+									    : 0;
 		for (int i = 0; i < list_->count(); i++) {
 			QListWidgetItem *item = list_->item(i);
-			const bool is_current = !found && !current.isEmpty() &&
-						QFileInfo(item->data(PATH_ROLE).toString()) == current_file;
-			found = found || is_current;
-			if (item->data(CURRENT_ROLE).toBool() != is_current)
-				item->setData(CURRENT_ROLE, is_current);
+			const bool is_current = item->data(CURRENT_ROLE).toBool();
+			const int state = static_cast<int>(is_current ? status.state : AutoHideState::Hidden);
+			if (item->data(STATE_ROLE).toInt() != state)
+				item->setData(STATE_ROLE, state);
+			if (is_current && item->data(SECONDS_ROLE).toInt() != seconds)
+				item->setData(SECONDS_ROLE, seconds);
 		}
 	}
 
@@ -778,12 +1276,18 @@ private:
 		}
 	}
 
-	/// @brief ドックから頼む処理(表示・今の画像の問い合わせ・削除・設定画面)。
+	/// @brief ドックから頼む処理(表示・今の画像の問い合わせ・削除・設定画面・ドロップしたファイルの保存)。
 	HistoryDockCallbacks callbacks_;
 	/// @brief サムネイルの一覧。
 	QListWidget *list_ = nullptr;
-	/// @brief 画像がまだないときの案内。
-	QLabel *empty_label_ = nullptr;
+	/// @brief 画像がまだないときの案内(文とアイコンを載せた部品)。
+	QWidget *empty_widget_ = nullptr;
+	/// @brief 画像がないときの案内の下のアイコン。
+	QLabel *empty_icon_ = nullptr;
+	/// @brief アイコンの元の画像(白一色)。読めなかったら空。
+	QImage empty_icon_source_;
+	/// @brief ドラッグ中にドックの縁を囲む枠。ドラッグしていないときは隠す。
+	QFrame *drop_frame_ = nullptr;
 	/// @brief 画像を表示できなかった理由のお知らせの帯。出ていないときは隠す。
 	QLabel *notice_label_ = nullptr;
 	/// @brief お知らせを NOTICE_DURATION_MS 後に消すタイマー。
@@ -810,6 +1314,8 @@ private:
 	QTimer refresh_timer_;
 	/// @brief 今の画像を定期的に問い合わせるタイマー。
 	QTimer current_timer_;
+	/// @brief 非表示のボタン(✕)の上でマウスを押したら true。離したときに、押したボタンかを見分けるため。
+	bool close_pressed_ = false;
 	/**
 	 * @brief サムネイルを作るスレッド。
 	 * @details OBS 全体で共有のスレッドではなく専用のものを使う。ドックを消すときに、
@@ -824,7 +1330,7 @@ QPointer<HistoryWidget> dock_widget;
 } // namespace
 
 /**
- * @brief 履歴ドックを作り、OBS に登録する。
+ * @brief 表示履歴のドックを作り、OBS に登録する。
  *
  * @details 仕様の詳細は history-dock.hpp の宣言側を参照。
  */
@@ -866,7 +1372,7 @@ void history_dock_clear_notice()
 }
 
 /**
- * @brief 履歴ドックの裏の処理を止める。
+ * @brief 表示履歴のドックの裏の処理を止める。
  *
  * @details 仕様の詳細は history-dock.hpp の宣言側を参照。
  */
@@ -877,7 +1383,7 @@ void history_dock_shutdown()
 }
 
 /**
- * @brief 履歴ドックを OBS から外す。
+ * @brief 表示履歴のドックを OBS から外す。
  *
  * @details 仕様の詳細は history-dock.hpp の宣言側を参照。
  */

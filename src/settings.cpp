@@ -20,6 +20,7 @@
 #include <util/platform.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace {
@@ -38,6 +39,8 @@ constexpr const char *KEY_MAX_SIZE_PERCENT = "max_size_percent";
 constexpr const char *KEY_ALWAYS_ON_TOP = "always_on_top";
 /// @brief 設定ファイルのキー名(スタジオモードでもすぐに配信画面に表示する)。
 constexpr const char *KEY_STUDIO_MODE_SHOW_ON_PROGRAM = "studio_mode_show_on_program";
+/// @brief 設定ファイルのキー名(上限枚数)。
+constexpr const char *KEY_MAX_SAVED_IMAGES = "max_saved_images";
 
 /// @brief 今の設定値。settings_load() で読み込み、settings_save() で変更する。
 PluginSettings current;
@@ -51,6 +54,7 @@ PluginSettings clamp_settings(PluginSettings settings)
 {
 	settings.display_seconds = std::clamp(settings.display_seconds, DISPLAY_SECONDS_MIN, DISPLAY_SECONDS_MAX);
 	settings.max_size_percent = std::clamp(settings.max_size_percent, MAX_SIZE_PERCENT_MIN, MAX_SIZE_PERCENT_MAX);
+	settings.max_saved_images = std::clamp(settings.max_saved_images, MAX_SAVED_IMAGES_MIN, MAX_SAVED_IMAGES_MAX);
 	return settings;
 }
 
@@ -71,6 +75,19 @@ std::string settings_path()
 	std::string result = path ? path : "";
 	bfree(path);
 	return result;
+}
+
+/**
+ * @brief 今の設定値をログに出す。読み込んだとき・保存したときに、不具合調査で値を確かめられるように。
+ * @param action 何をしたか("loaded" / "saved")。
+ */
+void log_current(const char *action)
+{
+	obs_log(LOG_INFO,
+		"settings: %s (display %d s, max size %d%%, always on top %s, studio mode on program %s,"
+		" keep %d images)",
+		action, current.display_seconds, current.max_size_percent, current.always_on_top ? "on" : "off",
+		current.studio_mode_show_on_program ? "on" : "off", current.max_saved_images);
 }
 
 } // namespace
@@ -106,18 +123,18 @@ void settings_load()
 	obs_data_set_default_int(data, KEY_MAX_SIZE_PERCENT, defaults.max_size_percent);
 	obs_data_set_default_bool(data, KEY_ALWAYS_ON_TOP, defaults.always_on_top);
 	obs_data_set_default_bool(data, KEY_STUDIO_MODE_SHOW_ON_PROGRAM, defaults.studio_mode_show_on_program);
+	obs_data_set_default_int(data, KEY_MAX_SAVED_IMAGES, defaults.max_saved_images);
 
 	PluginSettings loaded;
 	loaded.display_seconds = static_cast<int>(obs_data_get_int(data, KEY_DISPLAY_SECONDS));
 	loaded.max_size_percent = static_cast<int>(obs_data_get_int(data, KEY_MAX_SIZE_PERCENT));
 	loaded.always_on_top = obs_data_get_bool(data, KEY_ALWAYS_ON_TOP);
 	loaded.studio_mode_show_on_program = obs_data_get_bool(data, KEY_STUDIO_MODE_SHOW_ON_PROGRAM);
+	loaded.max_saved_images = static_cast<int>(obs_data_get_int(data, KEY_MAX_SAVED_IMAGES));
 	obs_data_release(data);
 
 	current = clamp_settings(loaded);
-	obs_log(LOG_INFO, "settings: loaded (display %d s, max size %d%%, always on top %s, studio mode on program %s)",
-		current.display_seconds, current.max_size_percent, current.always_on_top ? "on" : "off",
-		current.studio_mode_show_on_program ? "on" : "off");
+	log_current("loaded");
 }
 
 /**
@@ -139,16 +156,23 @@ bool settings_save(const PluginSettings &settings)
 	obs_data_set_int(data, KEY_MAX_SIZE_PERCENT, current.max_size_percent);
 	obs_data_set_bool(data, KEY_ALWAYS_ON_TOP, current.always_on_top);
 	obs_data_set_bool(data, KEY_STUDIO_MODE_SHOW_ON_PROGRAM, current.studio_mode_show_on_program);
+	obs_data_set_int(data, KEY_MAX_SAVED_IMAGES, current.max_saved_images);
 	const bool saved = obs_data_save_json_safe(data, path.c_str(), "tmp", "bak");
 	obs_data_release(data);
 
-	if (saved) {
-		obs_log(LOG_INFO,
-			"settings: saved (display %d s, max size %d%%, always on top %s, studio mode on program %s)",
-			current.display_seconds, current.max_size_percent, current.always_on_top ? "on" : "off",
-			current.studio_mode_show_on_program ? "on" : "off");
-	} else {
+	if (saved)
+		log_current("saved");
+	else
 		obs_log(LOG_WARNING, "settings: failed to save %s", path.c_str());
-	}
 	return saved;
+}
+
+/**
+ * @brief 「最大サイズの割合」から、キャンバスの幅と高さにかける割合(√割合)を出す。
+ *
+ * @details 仕様の詳細は settings.hpp の宣言側を参照。
+ */
+double max_size_side_ratio(int percent)
+{
+	return std::sqrt(static_cast<double>(percent) / 100.0);
 }

@@ -13,20 +13,28 @@
  *   表示ホットキー 押下 ────────────────────────────┘     (UI スレッド)
  *        ├→ save_clipboard_image()         画像を保存(clipboard-capture.cpp)
  *        └→ show_saved_image()             保存した画像を表示する共通処理
+ *   「画像を新しい 'Clipboard Image' に表示」ホットキー ─→ on_show_requested(new_source = true)
+ *        新しい画像ソース(「Clipboard Image 2」など)を作って表示し、それをアクティブにする(上と同じ流れ)
  *             ├→ show_image_on_current_scene()  シーンに表示(image-display.cpp)
- *             ├→ cleanup_saved_images()         古い画像を掃除(clipboard-capture.cpp)
+ *             ├→ cleanup_saved_images()         古い画像を掃除(clipboard-capture.cpp)。フェードで差し替えるときは、差し替えが終わった後
  *             └→ auto_hide_restart()            一定時間後に自動で非表示(auto-hide.cpp)
  *
  *   表示履歴のドックのサムネイルをクリック ─→ show_history_image() ─→ show_saved_image()
+ *        (表示中の今の画像のクリックは、表示ではなく一時停止/再開。下の toggle_pause())
+ *   表示履歴のドックの右クリック > 追加して表示 ─→ show_history_image(new_source = true) ─→ show_saved_image()
+ *   表示履歴のドックに画像ファイルをドラッグ&ドロップ ─→ on_images_dropped()
+ *        └→ save_image_file()  1 つずつ保存して、表示履歴に足す(表示はしない。clipboard-capture.cpp)
  *   表示履歴のドックの右クリック > 削除 ─→ delete_history_image()
  *        ├→ clear_clipboard_image()        今の画像なら、即座に非表示にして参照を外す(image-display.cpp)
  *        └→ trash_saved_image()            ごみ箱に送る(clipboard-capture.cpp)
  *   「前の画像を表示」ホットキー ─→ on_show_previous_requested() ─→ show_history_image()
  *
- *   非表示ホットキー 押下 ──→ on_hide_requested() ─→ hide_clipboard_image()  全シーンでフェードアウト(image-display.cpp)
+ *   非表示ホットキー 押下 ──→ on_hide_requested() ─→ hide_image() ─→ hide_clipboard_image()  全シーンでフェードアウト(image-display.cpp)
+ *   表示履歴のドックの非表示のボタン・右クリック > 非表示 ─→ hide_image()
  *
- *   一時停止ホットキー 押下 ──→ on_toggle_pause_requested() ─→ auto_hide_toggle_pause()
+ *   一時停止ホットキー 押下 ──→ on_toggle_pause_requested() ─→ toggle_pause() ─→ auto_hide_toggle_pause()
  *                                自動で非表示にするタイマーの一時停止/再開(auto-hide.cpp)
+ *   表示履歴のドックの表示中の今の画像をクリック・右クリック > 一時停止/再開 ─→ toggle_pause()
  *
  *   シーンの読み込み・切り替え・終了の途中に受け付けた操作は、何もせずに無視する(accept_user_action())
  *
@@ -34,6 +42,7 @@
  *   表示できたときは、そのお知らせを消す(show_saved_image())
  *
  *   ツール > Clipboard Image > 設定... ─→ open_settings_dialog()  設定画面(settings-dialog.cpp)
+ *        └→ 「表示履歴を全て削除」 ─→ delete_all_history_images()  表示履歴の画像をすべてごみ箱に移す
  * @endcode
  *
  * 関連ファイル:
@@ -107,7 +116,7 @@ bool scenes_ready = false;
  * @return 受け付けてよいなら true。
  *
  * @note 呼び出し元: on_show_requested()・show_history_image()・on_show_previous_requested()・delete_history_image()・
- *       on_hide_requested()・on_toggle_pause_requested()。
+ *       delete_all_history_images()・hide_image()・toggle_pause()。
  * @note スレッド: UI スレッドで呼ぶこと。
  */
 bool accept_user_action(const char *action, bool shows_image = false)
@@ -130,12 +139,16 @@ bool accept_user_action(const char *action, bool shows_image = false)
  * 表示履歴から出したときも、ここを通す(フェード・自動で非表示・一時停止が同じように効くように)。
  * 表示中にもう一度呼ばれると、画像が差し替わり、タイマーも最初からやり直す(表示時間の延長)。
  *
- * @param image 表示する画像(保存フォルダにあるもの)。
+ * new_source が true なら、新しい画像ソースを作って表示する(show_image_on_current_scene())。
+ * 一時停止中なら一時停止のまま、カウントだけ最初からにする(別の画像を表示したときと同じ。auto_hide_restart())。
+ *
+ * @param image      表示する画像(保存フォルダにあるもの)。
+ * @param new_source true なら、新しい画像ソースを作って表示する(「画像を新しい 'Clipboard Image' に表示」)。
  *
  * @note スレッド: UI スレッドで呼ぶこと。
  * @see on_show_requested(), show_history_image()(呼び出し元)
  */
-void show_saved_image(const SavedImage &image)
+void show_saved_image(const SavedImage &image, bool new_source = false)
 {
 	/*
 	 * 何も表示されていないのに一時停止が残っていたら、貼る前に解除する。
@@ -146,13 +159,17 @@ void show_saved_image(const SavedImage &image)
 		auto_hide_on_image_hidden();
 
 	/* 保存した画像を現在のシーンに表示する */
-	const bool shown = show_image_on_current_scene(image);
+	const bool shown = show_image_on_current_scene(image, new_source);
 
 	/*
 	 * 表示するたびに古い画像を掃除する。長い配信で何枚も貼っても、保存フォルダがたまり続けないように。
-	 * 表示を始めた後に行うのは、今表示する画像と差し替え待ちの画像を「使用中」として確実に残すため
+	 * 掃除は、表示の操作が完了した時点で 1 回行う。
+	 * - すぐに表示できたとき: ここで掃除する。表示を始めた後に行うのは、今表示した画像を「使用中」として確実に残すため
+	 * - 表示中の画像をフェードで差し替えるとき: ここでは掃除せず、差し替えが終わったときに image-display.cpp が掃除する
+	 *   (待っている間は前の画像もまだ使用中で、ここで掃除しても、上限の外にある前の画像を削除できないため)
 	 */
-	cleanup_saved_images(clipboard_images_in_use());
+	if (!is_clipboard_image_swap_pending())
+		cleanup_saved_images(clipboard_images_in_use());
 
 	/* 表示できなければタイマーも動かさない */
 	if (!shown)
@@ -172,12 +189,13 @@ void show_saved_image(const SavedImage &image)
  * 画像が取れなければ、理由をログに残して何もしない。
  * シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
  *
- * @param trigger どこから呼ばれたか("menu" / "hotkey")。ログ用。
+ * @param trigger    どこから呼ばれたか("menu" / "hotkey" / "new source hotkey")。ログ用。
+ * @param new_source true なら、新しい画像ソースを作って表示する(「画像を新しい 'Clipboard Image' に表示」ホットキー)。
  *
  * @note スレッド: 必ず UI スレッドで呼ぶこと(Qt のクリップボードは UI スレッドからしか触れないため)。
  * @see add_tools_submenu()、hotkeys(呼び出し元)
  */
-void on_show_requested(const char *trigger)
+void on_show_requested(const char *trigger, bool new_source = false)
 {
 	obs_log(LOG_INFO, "show requested (trigger: %s)", trigger);
 	if (!accept_user_action("show", true))
@@ -188,7 +206,7 @@ void on_show_requested(const char *trigger)
 	if (!image)
 		return;
 
-	show_saved_image(*image);
+	show_saved_image(*image, new_source);
 }
 
 /**
@@ -198,15 +216,17 @@ void on_show_requested(const char *trigger)
  * 掃除などでファイルが消えていた場合は、理由をログに残して何もしない。
  * シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
  *
- * @param path    画像ファイルのパス(UTF-8)。
- * @param trigger どこから呼ばれたか("history" / "previous hotkey")。ログ用。
+ * @param path       画像ファイルのパス(UTF-8)。
+ * @param trigger    どこから呼ばれたか("history" / "previous hotkey")。ログ用。
+ * @param new_source true なら、新しい画像ソースを作って表示する(ドックの「追加して表示」)。
  *
  * @note スレッド: UI スレッドで呼ぶこと。
  * @see history_dock_register()(クリックされたとき)、on_show_previous_requested()(呼び出し元)
  */
-void show_history_image(const std::string &path, const char *trigger)
+void show_history_image(const std::string &path, const char *trigger, bool new_source = false)
 {
-	obs_log(LOG_INFO, "show history image requested (trigger: %s): %s", trigger, path.c_str());
+	obs_log(LOG_INFO, "show history image requested (trigger: %s%s): %s", trigger, new_source ? ", new source" : "",
+		path.c_str());
 	if (!accept_user_action("show history image", true))
 		return;
 
@@ -214,7 +234,50 @@ void show_history_image(const std::string &path, const char *trigger)
 	if (!image)
 		return;
 
-	show_saved_image(*image);
+	show_saved_image(*image, new_source);
+}
+
+/**
+ * @brief 表示履歴のドックにドラッグ&ドロップしたファイルを保存し、表示履歴に足す。
+ *
+ * @details
+ * ドラッグ&ドロップは、利用者ができると思った操作を受け止める保険の機能なので、表示はせずに表示履歴に足すだけにする
+ * (表示はドックのクリックで行う)。設定の項目も持たない。
+ * - ファイルは渡された順に 1 つずつ保存する(最後のファイルが一番新しい画像になる)
+ * - 保存だけならシーンに触らないので、シーンの読み込み中でも受け付ける
+ * - 表示しないので、表示のときの掃除が走らない。保存フォルダが上限の枚数を超えないよう、ここで掃除する。
+ *   ただしシーンの読み込み中は掃除しない(使用中の画像を調べるときに 'Clipboard Image' を触るため。次に表示したときに掃除される)
+ *
+ * 画像かどうかは、コピーしたファイルを表示するときと同じ保存の処理(save_image_file())が、ファイルの中身で判断する。
+ * 1 枚も足せなかったとき(画像として読めるファイルがない、手元のファイルがない、など)だけ、
+ * お知らせ(ImageNotRecognized)を出す。1 枚でも足せたら、画像ではないファイルは黙って飛ばす
+ * (足した画像が並ぶので成功は分かり、混ざったファイルはたいてい選び間違いのため。
+ * お知らせを出すと、やり直したときに同じ画像が増えることもある)。
+ *
+ * @param paths ドロップした手元のファイルのパス(UTF-8)。画像ではないファイルも含む。空のこともある。
+ *
+ * @note 呼び出し元: history-dock.cpp(ドロップしたとき)。
+ * @note スレッド: UI スレッドで呼ぶこと。
+ */
+void on_images_dropped(const std::vector<std::string> &paths)
+{
+	obs_log(LOG_INFO, "images dropped: %zu file(s)", paths.size());
+	notice_begin_operation();
+
+	bool saved_any = false;
+	for (const std::string &path : paths) {
+		if (save_image_file(path))
+			saved_any = true;
+		else
+			obs_log(LOG_INFO, "drop: not an image or cannot save %s", path.c_str());
+	}
+	if (!saved_any) {
+		obs_log(LOG_INFO, "drop: no image added");
+		notice_report(Notice::ImageNotRecognized);
+		return;
+	}
+	if (scenes_ready)
+		cleanup_saved_images(clipboard_images_in_use());
 }
 
 /**
@@ -229,11 +292,27 @@ bool same_file(const std::string &a, const std::string &b)
 }
 
 /**
+ * @brief 今の画像を外す。配信者が今の画像を削除するとき、ファイルを消す前に呼ぶ。
+ *
+ * @details
+ * - 全シーンの 'Clipboard Image' を即座に非表示にし、画像ファイルの参照を外す(clear_clipboard_image())。
+ *   OBS の画像ソースは読み込んだ画像を持っていて、ファイルを先に消しても画面に残ってしまうため
+ * - 自動非表示のタイマーと一時停止も解除する(グループの中に置いた場合は非表示の通知が届かないため、通知を待たずにここで解除する)
+ *
+ * @note 呼び出し元: delete_history_image()・delete_all_history_images()。
+ */
+void release_current_image()
+{
+	clear_clipboard_image();
+	auto_hide_on_image_hidden();
+}
+
+/**
  * @brief 「前の画像を表示」ホットキーの処理。
  *
  * @details
  * 今の画像('Clipboard Image' が参照している画像。最後に表示した画像)より 1 つ古い画像を表示する。押すたびにさかのぼる。
- * - 表示中か非表示かに関係なく、今の画像を基準にする。履歴ドックのハイライトと同じ画像なので、
+ * - 表示中か非表示かに関係なく、今の画像を基準にする。表示履歴のドックのハイライトと同じ画像なので、
  *   押す前にドックを見れば、何が出るかが分かる
  * - 今の画像が一番古い画像なら、それより前はないので、今の画像をもう一度表示する
  *   - 非表示なら、今の画像を表示する
@@ -288,11 +367,9 @@ void on_show_previous_requested()
  *
  * @details
  * 配信者が選んで消す操作なので、今の画像でも削除する(古い画像の自動の掃除とは違い、使用中でも残さない)。
- * 1. 今の画像なら、全シーンの 'Clipboard Image' を即座に非表示にし、画像ファイルの参照を外す(clear_clipboard_image())。
- *    自動非表示のタイマーと一時停止も解除する(グループの中に置いた場合は非表示の通知が届かないため、通知を待たずにここで解除する)
+ * 1. 今の画像なら、全シーンの 'Clipboard Image' を即座に非表示にし、画像ファイルの参照を外す(release_current_image())
  * 2. ファイルを OS のごみ箱に送る(trash_saved_image())。確認の画面は出さない(ごみ箱から元に戻せるため)
  *
- * 1 を先に行うのは、OBS の画像ソースが読み込んだ画像を持っていて、ファイルを先に消しても画面に残ってしまうため。
  * ごみ箱に送れなかった場合も、1 は済んでいる(見せたくない画像が画面に出たままにならないことを優先する)。
  * 今の画像でなければ、2 だけを行う。差し替え待ちの画像は今の画像として扱うので、1 で差し替えも取り消される。
  * シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
@@ -308,11 +385,44 @@ void delete_history_image(const std::string &path)
 	if (!accept_user_action("delete"))
 		return;
 
-	if (same_file(path, current_clipboard_image())) {
-		clear_clipboard_image();
-		auto_hide_on_image_hidden();
-	}
+	if (same_file(path, current_clipboard_image()))
+		release_current_image();
 	trash_saved_image(path);
+}
+
+/**
+ * @brief 表示履歴の画像を、すべてごみ箱に移す(設定画面の「表示履歴を全て削除」)。
+ *
+ * @details
+ * 対象は、表示履歴のドックに並んでいる画像(list_saved_images()。保存フォルダにある、プラグインが付けた名前の画像すべて)。
+ * 配信者が選んで消す操作なので、1 枚ずつの削除(delete_history_image())と同じく、今の画像も削除する。
+ * 1. 今の画像が含まれていれば、全シーンの 'Clipboard Image' を即座に非表示にし、画像ファイルの参照を外す(release_current_image())
+ * 2. 画像を 1 枚ずつ OS のごみ箱に送る(trash_saved_image())。確認は設定画面で済んでいる
+ *
+ * 1 を 1 回だけ行い、2 を繰り返す(1 枚ずつ delete_history_image() を呼ぶと、今の画像の確認を何度も行うことになるため)。
+ * シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
+ *
+ * @note 呼び出し元: settings-dialog.cpp(確認の画面で OK を押したとき)。
+ * @note スレッド: UI スレッドで呼ぶこと。
+ */
+void delete_all_history_images()
+{
+	obs_log(LOG_INFO, "delete all history images requested");
+	if (!accept_user_action("delete all"))
+		return;
+
+	const std::vector<std::string> images = list_saved_images();
+	const std::string current = current_clipboard_image();
+	if (std::any_of(images.cbegin(), images.cend(),
+			[&current](const std::string &path) { return same_file(path, current); }))
+		release_current_image();
+
+	size_t trashed = 0;
+	for (const std::string &path : images) {
+		if (trash_saved_image(path))
+			trashed++;
+	}
+	obs_log(LOG_INFO, "delete all: moved %zu of %zu image(s) to trash", trashed, images.size());
 }
 
 /**
@@ -358,39 +468,55 @@ void add_tools_submenu()
  *
  * シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
  *
+ * @param trigger 操作の入り口(ログ用。"hotkey" / "history")。
+ *
  * @note スレッド: UI スレッドで呼ぶこと。
- * @see hotkeys(呼び出し元)
+ * @see on_hide_requested()(ホットキー)、history_dock_register()(表示履歴のドックの非表示のボタン・右クリックメニュー)
  */
-void on_hide_requested()
+void hide_image(const char *trigger)
 {
 	if (!accept_user_action("hide"))
 		return;
 
-	if (!is_clipboard_image_showing()) {
+	if (is_clipboard_image_showing()) {
+		obs_log(LOG_INFO, "hide requested (trigger: %s)", trigger);
+		hide_clipboard_image(true);
+	} else {
 		obs_log(LOG_INFO, "hide: no image shown");
-		auto_hide_on_image_hidden();
-		return;
 	}
-
-	obs_log(LOG_INFO, "hide requested (trigger: hotkey)");
-	hide_clipboard_image(true);
+	/* 何も表示していなくても、残っていた一時停止があれば解除する */
 	auto_hide_on_image_hidden();
 }
 
+/// @brief 「'Clipboard Image' を非表示」ホットキーの処理。hide_image() を呼ぶ。
+void on_hide_requested()
+{
+	hide_image("hotkey");
+}
+
 /**
- * @brief 「自動非表示を一時停止/再開」ホットキーの処理。
+ * @brief 自動非表示の一時停止と再開を切り替える。
  *
  * @details auto_hide_toggle_pause() を呼ぶ。シーンの読み込み・切り替え・終了の途中は、何もしない(accept_user_action())。
  *          表示中かどうかを調べるときに、片付け中のシーンを触らないため。
  *
+ * @param trigger 操作の入り口(ログ用。"hotkey" / "history")。
+ *
  * @note スレッド: UI スレッドで呼ぶこと。
- * @see hotkeys(呼び出し元)
+ * @see on_toggle_pause_requested()(ホットキー)、history_dock_register()(表示履歴のドックのクリック・右クリックメニュー)
  */
-void on_toggle_pause_requested()
+void toggle_pause(const char *trigger)
 {
 	if (!accept_user_action("toggle pause"))
 		return;
+	obs_log(LOG_INFO, "toggle pause requested (trigger: %s)", trigger);
 	auto_hide_toggle_pause();
+}
+
+/// @brief 「自動非表示を一時停止/再開」ホットキーの処理。toggle_pause() を呼ぶ。
+void on_toggle_pause_requested()
+{
+	toggle_pause("hotkey");
 }
 
 /**
@@ -451,6 +577,8 @@ void on_hotkey_pressed(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 HotkeyEntry hotkeys[] = {
 	{"clipboard_image_overlay.show", "Hotkey.ShowClipboardImage", "show_hotkey",
 	 []() { on_show_requested("hotkey"); }, OBS_INVALID_HOTKEY_ID},
+	{"clipboard_image_overlay.show_new_source", "Hotkey.ShowInNewSource", "show_new_source_hotkey",
+	 []() { on_show_requested("new source hotkey", true); }, OBS_INVALID_HOTKEY_ID},
 	{"clipboard_image_overlay.show_previous", "Hotkey.ShowPrevious", "previous_hotkey", on_show_previous_requested,
 	 OBS_INVALID_HOTKEY_ID},
 	{"clipboard_image_overlay.hide", "Hotkey.Hide", "hide_hotkey", on_hide_requested, OBS_INVALID_HOTKEY_ID},
@@ -540,7 +668,7 @@ void on_frontend_save(obs_data_t *save_data, bool saving, void *)
  * - シーン一覧の変更時(SCENE_LIST_CHANGED): 追加されたシーンの通知も登録する。
  *   読み込み・切り替え・終了の途中は登録しない(scenes_ready)。
  * - 終了時(EXIT): 設定画面が開いていれば閉じ、自動で消すタイマーと、画像差し替えのタイマーを止める。
- *   履歴ドックのフォルダの見張りとサムネイルの作成も止める。
+ *   表示履歴のドックのフォルダの見張りとサムネイルの作成も止める。
  *   終了処理の途中でタイマーなどが発火し、片付け中のシーンやソース・画面を触るのを防ぐため。
  *
  * @param event 発生したイベント。
@@ -591,8 +719,8 @@ void on_frontend_event(obs_frontend_event event, void *)
 /**
  * @brief プラグインの読み込み時の処理。OBS の起動時に 1 回呼ばれる。
  *
- * @details ツールメニューの項目追加、ホットキー登録、表示履歴のドックの登録、
- *          保存処理と画面側イベント(起動完了・終了など)の登録を行う。
+ * @details 設定の読み込み、ツールメニューの項目追加、ホットキー登録、表示履歴のドックの登録、
+ *          設定画面から頼む処理の登録、保存処理と画面側イベント(起動完了・終了など)の登録を行う。
  *
  * @return true で読み込み成功。false を返すと OBS はこのプラグインを使わない。
  */
@@ -614,22 +742,46 @@ bool obs_module_load(void)
 
 	/*
 	 * 表示履歴のドック。クリックされた画像は、ホットキーと同じ処理で表示する。
+	 * 右クリックメニューの「追加して表示」は、「画像を新しい 'Clipboard Image' に表示」ホットキーと同じく、新しい画像ソースに表示する。
 	 * 右クリックメニューの「削除」は delete_history_image()、「設定...」は設定画面を開く。
+	 * 画像ファイルをドラッグ&ドロップしたら on_images_dropped()。
 	 * ドックのハイライトは今の画像('Clipboard Image' が参照している画像)で、表示中か非表示かは問わない。
+	 * 今の画像のカードには自動非表示の状態を出し、クリックで一時停止・再開、非表示のボタンで非表示にする(ホットキーと同じ処理)。
 	 * 問い合わせには、シーンの読み込み・切り替え・終了の途中は答えない(片付け中のシーンを触らないため)
 	 */
 	HistoryDockCallbacks dock_callbacks;
 	dock_callbacks.show = [](const std::string &path) {
 		show_history_image(path, "history");
 	};
+	dock_callbacks.show_new = [](const std::string &path) {
+		show_history_image(path, "history", true);
+	};
 	dock_callbacks.current = []() {
 		if (!scenes_ready)
 			return std::string();
 		return current_clipboard_image();
 	};
+	dock_callbacks.status = []() {
+		if (!scenes_ready)
+			return AutoHideStatus();
+		return auto_hide_status();
+	};
+	dock_callbacks.toggle_pause = []() {
+		toggle_pause("history");
+	};
+	dock_callbacks.hide = []() {
+		hide_image("history");
+	};
 	dock_callbacks.remove = delete_history_image;
+	dock_callbacks.drop = on_images_dropped;
 	dock_callbacks.open_settings = open_settings_dialog;
 	history_dock_register(std::move(dock_callbacks));
+
+	SettingsDialogCallbacks dialog_callbacks;
+	dialog_callbacks.delete_all_history = delete_all_history_images;
+	dialog_callbacks.list_sources = list_clipboard_sources;
+	dialog_callbacks.remove_sources = remove_clipboard_sources;
+	settings_dialog_register(std::move(dialog_callbacks));
 
 	obs_frontend_add_save_callback(on_frontend_save, nullptr);
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
