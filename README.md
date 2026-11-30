@@ -106,11 +106,13 @@ For privacy, see the [Privacy Policy](#privacy-policy). To report a security iss
 
 </details>
 
-## Testers
+## Acknowledgments
 
-Thank you to everyone who answered the test survey.
+Thank you to everyone who helped with the test!
 
-音無ユウト · [かったん](https://www.youtube.com/channel/UC7JkaWTpr8dekND5vdNyuPw) · [cuezaku](https://www.twitch.tv/cuezaku) · [コーラサワー](https://youtube.com/@colasour-halars) · [爽葉ことと](https://x.com/sayahakototo_vt) · [成乃リツ](https://www.youtube.com/@seino_ritsu) · りっつん
+音無ユウト, [かったん](https://www.youtube.com/channel/UC7JkaWTpr8dekND5vdNyuPw), [cuezaku](https://www.twitch.tv/cuezaku), [コーラサワー](https://youtube.com/@colasour-halars), [爽葉ことと](https://x.com/sayahakototo_vt), [成乃リツ](https://www.youtube.com/@seino_ritsu), [ちゃんたけ](https://x.com/chantakegame), [月尾](https://www.youtube.com/@TsukioProductions), りっつん (in no particular order)<br>
+Everyone who spread the word on social media and by word of mouth<br>
+All anonymous users who have used this plugin
 
 ## License
 
