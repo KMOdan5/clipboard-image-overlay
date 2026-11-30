@@ -5,7 +5,6 @@
 ; 版番号・名前・入れるファイルの場所は、buildspec.json の値をコマンドラインの /D で受け取る。
 ; 入れる場所は %ProgramData%/obs-studio/plugins/<name> で、マニュアルの zip の手順と同じ。
 ; 画面の文言は Inno Setup の標準のものを使う。独自の文言は、OBS の版が古いときの警告([CustomMessages])だけ。
-; 関連: #74
 
 #ifndef ProductName
   #error ProductName が指定されていません(/DProductName=...)
