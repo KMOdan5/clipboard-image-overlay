@@ -47,8 +47,7 @@ OBS の「ドック」メニューから「Clipboard Image の表示履歴」を
 
 <img src="../images/dock-menu.png" width="600" alt="「ドック」メニューの「Clipboard Image の表示履歴」">
 
-<!-- 画像: 表示履歴のドック(docs/images/history-dock.png)。画像を置いたら、次の行のコメントの記号を消す -->
-<!-- <img src="../images/history-dock.png" width="400" alt="Clipboard Image の表示履歴のドック"> -->
+<img src="../images/history-dock.png" width="720" alt="Clipboard Image の表示履歴のドック">
 
 ## 6. ホットキーを設定する
 
