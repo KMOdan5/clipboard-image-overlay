@@ -106,7 +106,7 @@ For privacy, see the [Privacy Policy](#privacy-policy). To report a security iss
 
 </details>
 
-## Testers
+## Acknowledgments
 
 Thank you to everyone who helped with the test!
 
