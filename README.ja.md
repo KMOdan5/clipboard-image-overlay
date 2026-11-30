@@ -112,7 +112,7 @@ Windows 用のファイルへのコード署名は、利用者が増えた段階
 
 音無ユウト, [かったん](https://www.youtube.com/channel/UC7JkaWTpr8dekND5vdNyuPw), [cuezaku](https://www.twitch.tv/cuezaku), [コーラサワー](https://youtube.com/@colasour-halars), [爽葉ことと](https://x.com/sayahakototo_vt), [成乃リツ](https://www.youtube.com/@seino_ritsu), [ちゃんたけ](https://x.com/chantakegame), [月尾](https://www.youtube.com/@TsukioProductions), りっつん(順不同)<br>
 SNS での拡散や口コミで広めてくださった皆様<br>
-ご利用いただいているすべての皆様
+ご利用いただいた匿名ユーザーの皆様
 
 ## ライセンス
 
