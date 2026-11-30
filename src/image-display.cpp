@@ -3,15 +3,30 @@
 
 /**
  * @file image-display.cpp
- * @brief 保存した画像を、プラグイン専用の画像ソースとして現在のシーンに表示する。
+ * @brief 保存した画像を、プラグイン専用の画像ソースとして現在のシーン(と、別キャンバスで今映っているシーン)に表示する。
  *
  * @details
  * 使う OBS の部品:
  * - 画像ソース(内部 ID: image_source)… 画像ファイルを表示する OBS 標準のソース。GIF のアニメーションも再生される
  * - シーンアイテム … シーンに置かれたソース。位置・大きさ・表示/非表示はここで持つ
  *
- * 専用ソースは名前「Clipboard Image」で 1 つだけ作り、毎回それを使い回す。
+ * 専用ソースは名前「Clipboard Image」で作り、毎回それを使い回す。
  * こうすることで、新しい画像を貼ると前の画像と差し替わり、画面に画像が溜まらない。
+ * 作るときは、画像ソースのプロパティ「表示されていないときに画像を読み込まない」をオンにする(create_image_source())。
+ *
+ * 画像ソースを増やす(「画像を新しい 'Clipboard Image' に表示」):
+ * - 新しい画像ソースを「Clipboard Image 2」「3」… と番号付きの名前で作り、それに表示する。前の画像ソースはそのまま残す
+ * - 新しい画像ソースには、それまでのアクティブのプロパティ・フィルタと、今のシーンでの見た目(位置を除く)を引き継ぐ。
+ *   位置は画面中央にする。今のシーンに置かれていなければ、見た目は初めて追加したときと同じ(画面中央とフェード)
+ * - プラグインが操作するのは、番号が一番大きい画像ソース(アクティブ)だけ。無印の「Clipboard Image」は 1 番として数える。
+ *   どのシーンにあるかに関係なく、全体で一番大きい番号を見る(シーンごとに見ると、シーンを切り替えるたびに操作の対象が変わるため)
+ * - アクティブ以外(非アクティブ)の画像ソースは、表示/非表示も含めて一切触らない(表示したまま残るのは配信者が消す)。
+ *   例外: カウント中に増やしたときは、前のアクティブを、残り時間がたったら一度だけ非表示にしてから手放す
+ *   (次々に出した画像が、古いものから順に消えるように。残したいときは一時停止してから増やす。retire_source())
+ * - アクティブを削除すると、一つ前の画像ソースがアクティブに戻る。それが表示中でも、自動で非表示にするタイマーは止め、
+ *   表示したまま残す(削除した画像のための残り時間で、配信者が残していた画像を非表示にしないため。item_removed_task())
+ *   古い画像の掃除では、非アクティブの画像ソースが参照している画像も残す(clipboard_images_in_use())
+ * - 以下の説明の「Clipboard Image」「専用ソース」は、アクティブの画像ソースのこと
  *
  * 大きさの決め方:
  * - 境界(バウンディングボックス)は使わない(OBS の既定と同じ「自動」)。
@@ -75,17 +90,26 @@
  * - グループの表示/非表示・位置・大きさは変えない。表示サイズはグループの拡大率に関係なく、キャンバスを基準に決める
  * - 「常に最前面に表示する」は、グループの中での最前面になる
  *
+ * 別キャンバス(縦型配信プラグインなどが OBS のキャンバスの仕組みで作る、メイン以外の画面):
+ * - どのプラグインのキャンバスでも同じように扱う。キャンバスのシーンは obs_canvas_enum_scenes()、
+ *   今映っているシーンは、キャンバスのチャンネル 0(トランジションなら、その切り替え先)で取る
+ * - 非表示・「表示中か」の判断・通知の受け付けは、メインと同じく全キャンバスの全シーンが対象(for_each_scene())
+ * - 表示は、別キャンバスで今映っているシーンに、配信者が Clipboard Image(メインと同じソース)を置いたときだけ行う。
+ *   置いていなければ追加しない(配信者の配置を崩さないため)。追加しないので、位置・フェードは設定しない
+ * - 表示サイズ(境界が「自動」のとき)と最前面への移動は、メインと同じ決まりで行う。表示サイズはそのキャンバスの大きさで計算する
+ * - メインで差し替え(フェードアウト → 差し替え → フェードイン)をするときは、別キャンバスの画像も一緒にフェードアウトさせ、
+ *   差し替えた後に表示する。画像ファイルはメインと同じソースなので、差し替えはメインで 1 回行えば済む
+ *
  * 今の画像を配信者が削除するとき(表示履歴のドックの「削除」):
  * - clear_clipboard_image() で、全シーンの Clipboard Image を即座に非表示にしてから、画像ファイルの参照を外す。
  *   ファイルを先に消しても、OBS は読み込んだ画像を持っているので画面に残ってしまうため
  *
- * 公開している関数は show_image_on_current_scene()、hide_clipboard_image()、
- * image_display_watch_scenes()、is_clipboard_image_showing()、clipboard_images_in_use()、
- * current_clipboard_image()、clear_clipboard_image()、image_display_shutdown()(image-display.hpp)。
+ * 公開している関数の説明は image-display.hpp を参照。
  */
 
 #include "image-display.hpp"
 #include "auto-hide.hpp"
+#include "clipboard-capture.hpp"
 #include "notice.hpp"
 #include "settings.hpp"
 
@@ -101,6 +125,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -141,49 +168,138 @@ void set_image_file(obs_source_t *source, const char *path)
 }
 
 /**
- * @brief ソースが、このプラグインが使う 'Clipboard Image' かどうかを判断する。
+ * @brief 名前が、プラグインの画像ソースの名前の形なら、その番号を返す。
+ *
+ * @details 無印の「Clipboard Image」は 1、「Clipboard Image 2」は 2。番号は 2 以上で、先頭に 0 を付けない形だけを数える。
+ *
+ * @param name ソースの名前(nullptr でもよい)。
+ * @return 番号。プラグインの名前の形でなければ 0。
+ *
+ * @note スレッド: どのスレッドから呼んでもよい(文字列を見るだけ)。
+ */
+int managed_number(const char *name)
+{
+	if (!name)
+		return 0;
+	const size_t base = std::strlen(SOURCE_NAME);
+	if (std::strncmp(name, SOURCE_NAME, base) != 0)
+		return 0;
+	const char *rest = name + base;
+	if (*rest == '\0')
+		return 1;
+	if (rest[0] != ' ' || rest[1] < '1' || rest[1] > '9')
+		return 0;
+	long number = 0;
+	for (const char *p = rest + 1; *p; ++p) {
+		/* 数字以外が混じる、または桁が多すぎる名前は、プラグインの名前として扱わない */
+		if (*p < '0' || *p > '9' || number > 1000000)
+			return 0;
+		number = number * 10 + (*p - '0');
+	}
+	return number >= 2 ? static_cast<int>(number) : 0;
+}
+
+/// @brief 番号から、プラグインの画像ソースの名前を作る(1 なら無印の「Clipboard Image」)。
+std::string managed_name(int number)
+{
+	return number <= 1 ? std::string(SOURCE_NAME) : std::string(SOURCE_NAME) + " " + std::to_string(number);
+}
+
+/// @brief ソースが OBS 標準の画像ソースかどうか。
+bool is_image_source(obs_source_t *source)
+{
+	const char *id = source ? obs_source_get_unversioned_id(source) : nullptr;
+	return id && std::strcmp(id, IMAGE_SOURCE_ID) == 0;
+}
+
+/**
+ * @brief 今のアクティブの画像ソースの名前。シーンの通知(UI スレッド以外からも届く)で見分けるために覚えておく。
+ * @details UI スレッドで active_source_name() を呼ぶたびに更新する。読み書きは active_name_mutex で守る。
+ */
+std::string active_name = SOURCE_NAME;
+/// @brief active_name を守るロック。
+std::mutex active_name_mutex;
+
+/**
+ * @brief プラグインの画像ソースのうち、一番大きい番号を返す。
+ * @details 削除の途中のソースと、画像ソース以外(配信者が同じ名前で作ったテキストなど)は数えない。
+ * @return 一番大きい番号。プラグインの画像ソースがなければ 0。
+ * @note スレッド: UI スレッドから呼ぶこと。
+ */
+int highest_managed_number()
+{
+	int highest = 0;
+	obs_enum_sources(
+		[](void *param, obs_source_t *source) {
+			if (is_image_source(source) && !obs_source_removed(source)) {
+				int *value = static_cast<int *>(param);
+				*value = std::max(*value, managed_number(obs_source_get_name(source)));
+			}
+			return true;
+		},
+		&highest);
+	return highest;
+}
+
+/**
+ * @brief アクティブの画像ソース(番号が一番大きいもの)の名前を求め、覚えておく。
+ * @return アクティブの名前。プラグインの画像ソースがなければ無印の「Clipboard Image」(次に作る名前)。
+ * @note スレッド: UI スレッドから呼ぶこと。
+ */
+std::string active_source_name()
+{
+	const std::string name = managed_name(highest_managed_number());
+	const std::lock_guard<std::mutex> lock(active_name_mutex);
+	active_name = name;
+	return name;
+}
+
+/**
+ * @brief ソースが、このプラグインのアクティブの 'Clipboard Image' かどうかを判断する。
  *
  * @details
- * 名前が SOURCE_NAME で、OBS 標準の画像ソースのものを、このプラグインのソースとして扱う。
+ * 名前がアクティブの名前で、OBS 標準の画像ソースのものを、このプラグインのソースとして扱う。
  * 配信者が同じ名前で別の種類のソース(テキストなど)を作っていても、それは触らない。
+ * 非アクティブの画像ソース(番号が一番大きくないもの)も、ここでは対象にしない(プラグインは触らないため)。
  * 削除の途中かどうかはここでは見ない。ソースを削除したときに届く通知(アイテムの削除)も、
  * このプラグインのソースのものとして受け取る必要があるため。使えるかどうかは find_managed_source() で判断する。
  *
  * プラグインのソースかどうかの判断は、すべてこの関数と find_managed_source() で行う。
- * 見分け方を変えるとき(名前以外の印で見分ける、複数のソースを扱うなど)は、この 2 つだけを直せばよいようにするため。
  *
  * @param source 調べるソース(nullptr でもよい)。
- * @param name   プラグインのソースの名前。省略すると SOURCE_NAME。
- * @return このプラグインのソースなら true。
+ * @param name   アクティブの名前。省略すると、最後に active_source_name() で求めた名前(シーンの通知から呼ぶとき用)。
+ * @return このプラグインのアクティブのソースなら true。
  *
  * @note スレッド: どのスレッドから呼んでもよい(シーンの通知の中からも呼ばれる)。
  */
-bool is_managed_source(obs_source_t *source, const char *name = SOURCE_NAME)
+bool is_managed_source(obs_source_t *source, const char *name = nullptr)
 {
-	if (!source || !name)
+	if (!source || !is_image_source(source))
 		return false;
 	const char *source_name = obs_source_get_name(source);
-	const char *source_id = obs_source_get_unversioned_id(source);
-	return source_name && source_id && std::strcmp(source_name, name) == 0 &&
-	       std::strcmp(source_id, IMAGE_SOURCE_ID) == 0;
+	if (!source_name)
+		return false;
+	if (name)
+		return std::strcmp(source_name, name) == 0;
+	const std::lock_guard<std::mutex> lock(active_name_mutex);
+	return active_name == source_name;
 }
 
 /**
- * @brief このプラグインが使う 'Clipboard Image' を探す。作りはしない。
+ * @brief このプラグインのアクティブの 'Clipboard Image'(番号が一番大きい画像ソース)を探す。作りはしない。
  *
- * @param name 探すソースの名前。省略すると SOURCE_NAME。名前を選んで探す場合に備えて、名前を渡せるようにしている。
  * @return 見つかったソース(参照カウント付き。使い終わったら obs_source_release() で解放する)。
- * @retval nullptr ない、別の種類のソースが同じ名前を使っている、または削除の途中。
+ * @retval nullptr ない、または削除の途中。
  *
+ * @note スレッド: UI スレッドから呼ぶこと。
  * @see is_managed_source()(判断の決まり)、get_or_create_image_source()(なければ作る)
  */
-obs_source_t *find_managed_source(const char *name = SOURCE_NAME)
+obs_source_t *find_managed_source()
 {
-	if (!name)
-		return nullptr;
-	obs_source_t *source = obs_get_source_by_name(name);
+	const std::string name = active_source_name();
+	obs_source_t *source = obs_get_source_by_name(name.c_str());
 	/* 削除の途中(OBS が片付けるまでの一瞬)のソースは使わない。消えるソースに画像を出してしまうため */
-	if (source && (!is_managed_source(source, name) || obs_source_removed(source))) {
+	if (source && (!is_managed_source(source, name.c_str()) || obs_source_removed(source))) {
 		obs_source_release(source);
 		return nullptr;
 	}
@@ -204,6 +320,94 @@ std::string image_file_of(obs_source_t *source)
 	return path;
 }
 
+/// @brief プライベート設定の中で、プラグインのデータをまとめて入れるキー。最後に表示した日時の秒数を入れる。
+constexpr const char *LAST_SHOWN_KEY = "last_shown";
+
+/**
+ * @brief 画像ソースに、プラグインが最後に表示した日時を記録する。
+ *
+ * @details
+ * ソースのプライベート設定(obs_source_get_private_settings())に入れる。プロパティの画面には出ず、
+ * シーンコレクションと一緒に OBS が保存する。プライベート設定は OBS 本体やほかのプラグインも使うので、
+ * プラグインの名前(PLUGIN_NAME)のキーの下にまとめて入れ、ほかのキーとぶつからないようにする。
+ * 日時は 1970 年からの秒数で持つ(表示するときに日付に直す)。
+ *
+ * @param source 表示した画像ソース。
+ */
+void record_last_shown(obs_source_t *source)
+{
+	obs_data_t *private_settings = obs_source_get_private_settings(source);
+	obs_data_t *mine = obs_data_get_obj(private_settings, PLUGIN_NAME);
+	if (!mine)
+		mine = obs_data_create();
+	obs_data_set_int(mine, LAST_SHOWN_KEY, static_cast<long long>(std::time(nullptr)));
+	obs_data_set_obj(private_settings, PLUGIN_NAME, mine);
+	obs_data_release(mine);
+	obs_data_release(private_settings);
+}
+
+/**
+ * @brief 画像ソースに記録した、プラグインが最後に表示した日時を返す。
+ *
+ * @param source 画像ソース。
+ * @return 1970 年からの秒数。記録がなければ 0。
+ */
+long long last_shown_of(obs_source_t *source)
+{
+	obs_data_t *private_settings = obs_source_get_private_settings(source);
+	obs_data_t *mine = obs_data_get_obj(private_settings, PLUGIN_NAME);
+	const long long seconds = mine ? obs_data_get_int(mine, LAST_SHOWN_KEY) : 0;
+	obs_data_release(mine);
+	obs_data_release(private_settings);
+	return seconds;
+}
+
+/**
+ * @brief 画像ソースを作る。
+ *
+ * @details
+ * base を渡したときは、base の画像ソースのプロパティ(「表示されていないときに画像を読み込まない」など)とフィルタを写す。
+ * 画像ファイルだけは path にする。同じシーンで続けて別の画像を出すときに、設定が変わらないようにするため。
+ * base がないときは、「表示されていないときに画像を読み込まない」をオンにして作る(OBS の既定はオフ)。
+ * 表示するたびに別の画像に差し替えるので、非表示の間に画像を持っておいても使い道がないため。
+ * 作った後は、配信者が変えた設定を上書きしない。
+ *
+ * @param name 作るソースの名前。
+ * @param path 設定する画像ファイルのパス(UTF-8)。
+ * @param base 設定を写す元の画像ソース。nullptr なら OBS の既定の設定で作る。
+ * @return 画像ソース(参照カウント付き)。
+ * @retval nullptr 作成に失敗した(お知らせも出す)。
+ */
+obs_source_t *create_image_source(const std::string &name, const char *path, obs_source_t *base = nullptr)
+{
+	obs_data_t *settings = obs_data_create();
+	if (base) {
+		obs_data_t *base_settings = obs_source_get_settings(base);
+		obs_data_apply(settings, base_settings);
+		obs_data_release(base_settings);
+	} else {
+		obs_data_set_bool(settings, "unload", true);
+	}
+	obs_data_set_string(settings, "file", path);
+	obs_source_t *source = obs_source_create(IMAGE_SOURCE_ID, name.c_str(), settings, nullptr);
+	obs_data_release(settings);
+
+	if (source && base) {
+		obs_source_copy_filters(source, base);
+		obs_log(LOG_INFO, "display: copied settings and filters from \"%s\"", obs_source_get_name(base));
+	}
+
+	if (source) {
+		obs_log(LOG_INFO, "display: created source \"%s\"", name.c_str());
+		/* 作ったソースがアクティブになる(番号が一番大きい)。通知で見分けられるよう、すぐに覚え直す */
+		active_source_name();
+	} else {
+		obs_log(LOG_WARNING, "display: failed to create source \"%s\"", name.c_str());
+		notice_report(Notice::DisplayFailed);
+	}
+	return source;
+}
+
 /**
  * @brief 専用の画像ソースを取得する。なければ作る。
  *
@@ -212,12 +416,30 @@ std::string image_file_of(obs_source_t *source)
  * 既存のソースの画像ファイルは、ここでは変えない。表示中の画像をフェードアウトしてから
  * 差し替える必要があるため、差し替えのタイミングは呼び出し元が決める。
  *
- * @param path 新しく作るときに設定する画像ファイルのパス(UTF-8)。
+ * new_source が true なら、アクティブがあっても新しい画像ソースを作る。名前は、一番大きい番号 + 1(ほかのソースが
+ * その名前を使っていれば、空いている次の番号)。プラグインの画像ソースが 1 つもなければ、無印の「Clipboard Image」を作る。
+ * 新しい画像ソースには、base のプロパティとフィルタを写す(create_image_source())。
+ *
+ * @param path       新しく作るときに設定する画像ファイルのパス(UTF-8)。
+ * @param new_source true なら、新しい画像ソースを作る(「画像を新しい 'Clipboard Image' に表示」)。
+ * @param base       new_source が true のとき、設定を写す元の画像ソース(それまでのアクティブ)。nullptr なら写さない。
  * @return 画像ソース(参照カウント付き。使い終わったら obs_source_release() で解放する)。
  * @retval nullptr 作成に失敗した、同じ名前の別種類のソースがある、または削除の途中。
  */
-obs_source_t *get_or_create_image_source(const char *path)
+obs_source_t *get_or_create_image_source(const char *path, bool new_source, obs_source_t *base = nullptr)
 {
+	const int highest = highest_managed_number();
+	if (new_source && highest > 0) {
+		/* 番号は増やす一方にする。名前が別の種類のソースで使われていれば、空いている次の番号にする */
+		for (int number = highest + 1;; number++) {
+			const std::string name = managed_name(number);
+			obs_source_t *existing = obs_get_source_by_name(name.c_str());
+			if (!existing)
+				return create_image_source(name, path, base);
+			obs_source_release(existing);
+		}
+	}
+
 	obs_source_t *source = find_managed_source();
 	if (source)
 		return source;
@@ -228,45 +450,36 @@ obs_source_t *get_or_create_image_source(const char *path)
 	 * - 削除の途中(OBS が片付けるまでの一瞬): 消えるソースに画像を出してしまうため
 	 * OBS は同じ名前のソースを 2 つ作れないので、新しく作ることもできない。
 	 */
-	source = obs_get_source_by_name(SOURCE_NAME);
+	const std::string name = managed_name(highest);
+	source = obs_get_source_by_name(name.c_str());
 	if (source) {
 		if (obs_source_removed(source)) {
-			obs_log(LOG_WARNING, "display: \"%s\" is being removed; try again", SOURCE_NAME);
+			obs_log(LOG_WARNING, "display: \"%s\" is being removed; try again", name.c_str());
 			notice_report(Notice::DisplayFailed);
 		} else {
 			obs_log(LOG_WARNING, "display: a source named \"%s\" exists but is not an image source (%s)",
-				SOURCE_NAME, obs_source_get_unversioned_id(source));
+				name.c_str(), obs_source_get_unversioned_id(source));
 			notice_report(Notice::SourceNameConflict);
 		}
 		obs_source_release(source);
 		return nullptr;
 	}
-
-	obs_data_t *settings = obs_data_create();
-	obs_data_set_string(settings, "file", path);
-	source = obs_source_create(IMAGE_SOURCE_ID, SOURCE_NAME, settings, nullptr);
-	obs_data_release(settings);
-
-	if (source) {
-		obs_log(LOG_INFO, "display: created source \"%s\"", SOURCE_NAME);
-	} else {
-		obs_log(LOG_WARNING, "display: failed to create source \"%s\"", SOURCE_NAME);
-		notice_report(Notice::DisplayFailed);
-	}
-	return source;
+	return create_image_source(name, path);
 }
 
 /**
- * @brief 画面(キャンバス)の大きさを取得する。
+ * @brief キャンバスの大きさを取得する。
  *
+ * @param canvas      対象のキャンバス。nullptr ならメインのキャンバス(OBS の設定 → 映像の基本解像度)。
  * @param[out] width  キャンバスの幅(ピクセル)。
  * @param[out] height キャンバスの高さ(ピクセル)。
  * @return 取得できたら true。
  */
-bool get_canvas_size(float &width, float &height)
+bool get_canvas_size(obs_canvas_t *canvas, float &width, float &height)
 {
 	obs_video_info ovi = {};
-	if (!obs_get_video_info(&ovi) || ovi.base_width == 0 || ovi.base_height == 0) {
+	const bool ok = canvas ? obs_canvas_get_video_info(canvas, &ovi) : obs_get_video_info(&ovi);
+	if (!ok || ovi.base_width == 0 || ovi.base_height == 0) {
 		obs_log(LOG_WARNING, "display: cannot get canvas size");
 		return false;
 	}
@@ -281,15 +494,17 @@ bool get_canvas_size(float &width, float &height)
  * @details
  * 基準点(配置)を中央にしてから画面中央に置く。基準点が中央なので、
  * 後で表示サイズが変わっても、画像は画面中央を中心に大きくなったり小さくなったりする。
- * 境界は「自動」(OBS_BOUNDS_NONE)にする(理由はファイル冒頭の説明を参照)。
+ * reset_bounds が true なら、境界は「自動」(OBS_BOUNDS_NONE)にする(理由はファイル冒頭の説明を参照)。
+ * 前の画像ソースの見た目を写したときは false にし、写した境界を残す。
  *
- * @param item 配置するシーンアイテム。
+ * @param item         配置するシーンアイテム。
+ * @param reset_bounds true なら、境界を「自動」にする。
  */
-void apply_default_position(obs_sceneitem_t *item)
+void apply_default_position(obs_sceneitem_t *item, bool reset_bounds = true)
 {
 	float canvas_w = 0.0f;
 	float canvas_h = 0.0f;
-	if (!get_canvas_size(canvas_w, canvas_h))
+	if (!get_canvas_size(nullptr, canvas_w, canvas_h))
 		return;
 
 	vec2 pos;
@@ -299,7 +514,8 @@ void apply_default_position(obs_sceneitem_t *item)
 	obs_sceneitem_defer_update_begin(item);
 	obs_sceneitem_set_alignment(item, OBS_ALIGN_CENTER);
 	obs_sceneitem_set_pos(item, &pos);
-	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_NONE);
+	if (reset_bounds)
+		obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_NONE);
 	obs_sceneitem_defer_update_end(item);
 
 	obs_log(LOG_INFO, "display: placed at center (%.0f, %.0f)", pos.x, pos.y);
@@ -309,13 +525,15 @@ void apply_default_position(obs_sceneitem_t *item)
  * @brief 画像の大きさに合わせて、表示サイズ(「変換の編集」の「大きさ」)を決める。
  *
  * @details
- * 画像が画面の幅・高さの「最大サイズの割合」(設定画面で変更。既定 60%)を超える場合だけ、収まるように縮小する。
+ * 「最大サイズの割合」(設定画面で変更。既定 60%)は、キャンバスの面積に対する割合として扱う。
+ * 最大の幅と高さは、画面の幅と高さにそれぞれ √(割合) をかけて出す(max_size_side_ratio())。
+ * 画像がその幅・高さを超える場合だけ、収まるように縮小する。
  * 縦横比は保つ(幅と高さに同じ倍率を使う)。小さい画像は等倍のまま拡大しない。
- * OBS では表示サイズを倍率で設定するため、計算した倍率を obs_sceneitem_set_scale() で設定する。
+ * OBS では表示サイズを倍率で設定するため、計算した倍率を丸めずに obs_sceneitem_set_scale() で設定する。
  *
- * 例: 画面 1920x1080、割合 60% → 最大 1152x648
- * - 3840x2160 の画像 → 0.3 倍(1152x648)
- * - 2000x500 の画像  → 0.576 倍(幅で決まる)
+ * 例: 画面 1920x1080、割合 60% → 最大 1487x837(√0.6 ≒ 0.775 倍。面積は画面の 60%)
+ * - 3840x2160 の画像 → 約 0.387 倍(1487x837)
+ * - 2000x500 の画像  → 約 0.744 倍(幅で決まる)
  * - 400x300 の画像   → 1 倍(そのまま)
  *
  * 画像や画面の大きさが取れない場合は、等倍(元の大きさのまま)にする。
@@ -327,10 +545,11 @@ void apply_default_position(obs_sceneitem_t *item)
  * ログにも実際と違う大きさが出て調査の妨げになる。境界の種類はシーンアイテムの設定値として
  * 確実に取得できるので、それで判定する。
  *
- * @param item  対象のシーンアイテム。
- * @param image 表示する画像の情報(幅・高さを使う)。
+ * @param item   対象のシーンアイテム。
+ * @param image  表示する画像の情報(幅・高さを使う)。
+ * @param canvas item が置かれているシーンのキャンバス。nullptr ならメインのキャンバス。
  */
-void apply_display_size(obs_sceneitem_t *item, const SavedImage &image)
+void apply_display_size(obs_sceneitem_t *item, const SavedImage &image, obs_canvas_t *canvas = nullptr)
 {
 	const PluginSettings &settings = settings_get();
 	if (obs_sceneitem_get_bounds_type(item) != OBS_BOUNDS_NONE) {
@@ -344,8 +563,8 @@ void apply_display_size(obs_sceneitem_t *item, const SavedImage &image)
 
 	if (image.width <= 0 || image.height <= 0) {
 		obs_log(LOG_WARNING, "display: unknown image size; showing at original size");
-	} else if (get_canvas_size(canvas_w, canvas_h)) {
-		const float ratio = static_cast<float>(settings.max_size_percent) / 100.0f;
+	} else if (get_canvas_size(canvas, canvas_w, canvas_h)) {
+		const float ratio = static_cast<float>(max_size_side_ratio(settings.max_size_percent));
 		const float max_w = canvas_w * ratio;
 		const float max_h = canvas_h * ratio;
 		const float fit =
@@ -374,7 +593,6 @@ void apply_display_size(obs_sceneitem_t *item, const SavedImage &image)
 void set_initial_fade_transitions(obs_sceneitem_t *item)
 {
 	for (const bool show : {true, false}) {
-
 		obs_source_t *fade = obs_source_create_private(FADE_TRANSITION_ID, nullptr, nullptr);
 		if (!fade) {
 			obs_log(LOG_WARNING, "display: failed to create fade transition (%s)", show ? "show" : "hide");
@@ -407,6 +625,20 @@ bool hide_item_instantly(obs_sceneitem_t *item)
 	obs_sceneitem_set_transition(item, false, transition);
 	obs_source_release(transition);
 	return changed;
+}
+
+/**
+ * @brief 表示中のシーンアイテムを非表示にする。非表示のものには何もしない。
+ *
+ * @param item 対象のシーンアイテム。
+ * @param fade true なら非表示トランジションでフェードアウトする。false なら即座に非表示にする(hide_item_instantly())。
+ * @return 非表示に切り替えたら true(もともと非表示なら false)。
+ */
+bool hide_item(obs_sceneitem_t *item, bool fade)
+{
+	if (!obs_sceneitem_visible(item))
+		return false;
+	return fade ? obs_sceneitem_set_visible(item, false) : hide_item_instantly(item);
 }
 
 /**
@@ -474,7 +706,7 @@ obs_sceneitem_t *add_hidden_scene_item(obs_scene_t *scene, obs_source_t *source)
 }
 
 /**
- * @brief シーンの中から、指定したソースが置かれているシーンアイテムをすべて集める。グループの中も探す。
+ * @brief シーンの中から、条件に合うソースが置かれているシーンアイテムをすべて集める。グループの中も探す。
  *
  * @details
  * 配信者が同じシーンに Clipboard Image を 2 つ以上置いている場合もあるため、
@@ -491,22 +723,24 @@ obs_sceneitem_t *add_hidden_scene_item(obs_scene_t *scene, obs_source_t *source)
  * OBS 31 で obs_scene_sceneitem_from_source() が非推奨になったため、
  * シーンアイテムを順に調べる obs_scene_enum_items() で探す。
  *
- * @param scene  探す対象のシーン。
- * @param source 探すソース。
+ * @param scene   探す対象のシーン。
+ * @param matches ソース(obs_source_t *)を受け取り、集める対象なら true を返す関数。
  * @return 見つかったシーンアイテム(それぞれ参照カウント付き。release_items() で解放する)。
  *         並びは OBS のソース一覧の下から順(グループの中のものは、グループの位置に入る)。
+ *
+ * @see collect_items()(同じソース)、collect_managed_items()(名前と種類が Clipboard Image のソース)
  */
-std::vector<obs_sceneitem_t *> collect_items(obs_scene_t *scene, obs_source_t *source)
+template<typename Pred> std::vector<obs_sceneitem_t *> collect_items_if(obs_scene_t *scene, Pred matches)
 {
 	struct search {
-		obs_source_t *source;
+		Pred *matches;
 		std::vector<obs_sceneitem_t *> found;
 
 		/// @brief 1 つのアイテムを調べる。グループなら中のアイテムも同じ関数で調べる。
 		static bool visit(obs_scene_t *, obs_sceneitem_t *item, void *param)
 		{
 			auto *ctx = static_cast<search *>(param);
-			if (obs_sceneitem_get_source(item) == ctx->source) {
+			if ((*ctx->matches)(obs_sceneitem_get_source(item))) {
 				obs_sceneitem_addref(item);
 				ctx->found.push_back(item);
 			} else if (obs_sceneitem_is_group(item)) {
@@ -514,10 +748,22 @@ std::vector<obs_sceneitem_t *> collect_items(obs_scene_t *scene, obs_source_t *s
 			}
 			return true; /* 全部集めるので最後まで調べる */
 		}
-	} ctx = {source, {}};
+	} ctx = {&matches, {}};
 
 	obs_scene_enum_items(scene, search::visit, &ctx);
 	return ctx.found;
+}
+
+/**
+ * @brief シーンの中から、指定したソースが置かれているシーンアイテムをすべて集める。グループの中も探す。
+ *
+ * @param scene  探す対象のシーン。
+ * @param source 探すソース。
+ * @return 見つかったシーンアイテム(collect_items_if() と同じ)。
+ */
+std::vector<obs_sceneitem_t *> collect_items(obs_scene_t *scene, obs_source_t *source)
+{
+	return collect_items_if(scene, [source](obs_source_t *candidate) { return candidate == source; });
 }
 
 /// @brief collect_items() で集めたシーンアイテムをすべて解放する。
@@ -529,7 +775,122 @@ void release_items(std::vector<obs_sceneitem_t *> &items)
 }
 
 /**
- * @brief 全シーン(グループの中を含む)に置かれた、指定したソースのシーンアイテムを順に処理する。
+ * @brief メイン以外のキャンバス(縦型配信プラグインなどが作るもの)を集める。
+ *
+ * @details 削除の印が付いたキャンバスは除く。obs_enum_canvases() はキャンバスの一覧をロックしたまま呼ぶので、
+ *          その中では参照を取るだけにして、処理は呼び出し元でロックの外で行う。
+ *
+ * @return キャンバス(それぞれ参照カウント付き。release_canvases() で解放する)。
+ */
+std::vector<obs_canvas_t *> collect_other_canvases()
+{
+	std::vector<obs_canvas_t *> canvases;
+	obs_enum_canvases(
+		[](void *param, obs_canvas_t *canvas) {
+			if ((obs_canvas_get_flags(canvas) & MAIN) == 0 && !obs_canvas_removed(canvas)) {
+				obs_canvas_t *ref = obs_canvas_get_ref(canvas);
+				if (ref)
+					static_cast<std::vector<obs_canvas_t *> *>(param)->push_back(ref);
+			}
+			return true;
+		},
+		&canvases);
+	return canvases;
+}
+
+/// @brief collect_other_canvases() で集めたキャンバスの参照を解放し、一覧を空にする。
+void release_canvases(std::vector<obs_canvas_t *> &canvases)
+{
+	for (obs_canvas_t *canvas : canvases)
+		obs_canvas_release(canvas);
+	canvases.clear();
+}
+
+/**
+ * @brief 出力に置かれたソースから、今映っているシーンを取り出す。
+ *
+ * @details トランジションなら、今映しているもの(トランジションの途中なら切り替え先)を返す。
+ *
+ * @param output 出力に置かれたソース(参照カウント付き)。この関数が解放する。
+ * @return 今映っているソース(参照カウント付き。使い終わったら obs_source_release() で解放する)。
+ * @retval nullptr output が nullptr、または何も映っていない。
+ */
+obs_source_t *take_active_source(obs_source_t *output)
+{
+	if (!output)
+		return nullptr;
+	obs_source_t *active = obs_source_get_type(output) == OBS_SOURCE_TYPE_TRANSITION
+				       ? obs_transition_get_active_source(output)
+				       : obs_source_get_ref(output);
+	obs_source_release(output);
+	return active;
+}
+
+/**
+ * @brief 別キャンバスで今映っているシーンを返す。
+ *
+ * @details キャンバスのチャンネル 0 に置かれたもの(トランジションなら、その切り替え先)を見る。
+ *          シーンでなければ(縦型配信プラグインが別の用途で使うキャンバスなど)扱わない。
+ *
+ * @param canvas 対象のキャンバス。
+ * @return シーン(ソースとして。参照カウント付き。使い終わったら obs_source_release() で解放する)。
+ * @retval nullptr シーンが映っていない。
+ */
+obs_source_t *get_canvas_active_scene(obs_canvas_t *canvas)
+{
+	obs_source_t *active = take_active_source(obs_canvas_get_channel(canvas, 0));
+	if (active && !obs_scene_from_source(active)) {
+		obs_source_release(active);
+		return nullptr;
+	}
+	return active;
+}
+
+/**
+ * @brief 全キャンバスの全シーンを順に処理する。
+ *
+ * @details
+ * メインのキャンバスは、OBS の画面のシーン一覧(obs_frontend_get_scenes())を使う。
+ * 別キャンバス(collect_other_canvases())は、キャンバスごとのシーン一覧(obs_canvas_enum_scenes())を使う。
+ * obs_canvas_enum_scenes() はシーンの一覧をロックしたまま呼ぶので、その中では参照を取るだけにして、処理はロックの外で行う。
+ *
+ * @param fn シーン(ソースとして)ごとに呼ぶ処理。false を返すと、そこで打ち切る。
+ *
+ * @note スレッド: UI スレッドから呼ぶこと。
+ */
+template<typename Fn> void for_each_scene(Fn fn)
+{
+	std::vector<obs_source_t *> scenes;
+
+	obs_frontend_source_list main_scenes = {};
+	obs_frontend_get_scenes(&main_scenes);
+	for (size_t i = 0; i < main_scenes.sources.num; i++)
+		scenes.push_back(obs_source_get_ref(main_scenes.sources.array[i]));
+	obs_frontend_source_list_free(&main_scenes);
+
+	std::vector<obs_canvas_t *> canvases = collect_other_canvases();
+	for (obs_canvas_t *canvas : canvases) {
+		obs_canvas_enum_scenes(
+			canvas,
+			[](void *param, obs_source_t *scene_source) {
+				static_cast<std::vector<obs_source_t *> *>(param)->push_back(
+					obs_source_get_ref(scene_source));
+				return true;
+			},
+			&scenes);
+	}
+	release_canvases(canvases);
+
+	bool keep_going = true;
+	for (obs_source_t *scene_source : scenes) {
+		if (keep_going && scene_source)
+			keep_going = fn(scene_source);
+		obs_source_release(scene_source);
+	}
+}
+
+/**
+ * @brief 全キャンバスの全シーン(グループの中を含む)に置かれた、指定したソースのシーンアイテムを順に処理する。
  *
  * @details 全シーンを対象にする処理(表示中かの判断・非表示にする処理)で共通に使う。
  *          同じシーンに 2 つ以上置かれていれば、すべてを渡す。
@@ -541,14 +902,11 @@ void release_items(std::vector<obs_sceneitem_t *> &items)
  */
 template<typename Fn> void for_each_item_in_all_scenes(obs_source_t *source, Fn fn)
 {
-	obs_frontend_source_list scenes = {};
-	obs_frontend_get_scenes(&scenes);
-
-	bool keep_going = true;
-	for (size_t i = 0; i < scenes.sources.num && keep_going; i++) {
-		obs_scene_t *scene = obs_scene_from_source(scenes.sources.array[i]);
+	for_each_scene([source, &fn](obs_source_t *scene_source) {
+		obs_scene_t *scene = obs_scene_from_source(scene_source);
 		if (!scene)
-			continue;
+			return true;
+		bool keep_going = true;
 		std::vector<obs_sceneitem_t *> items = collect_items(scene, source);
 		for (obs_sceneitem_t *item : items) {
 			if (!fn(item)) {
@@ -557,9 +915,8 @@ template<typename Fn> void for_each_item_in_all_scenes(obs_source_t *source, Fn 
 			}
 		}
 		release_items(items);
-	}
-
-	obs_frontend_source_list_free(&scenes);
+		return keep_going;
+	});
 }
 
 /**
@@ -613,36 +970,33 @@ bool in_studio_mode()
  *
  * 次をすべて満たすものをコピーとして扱う(OBS 本体の TransitionToScene() の作り方に合わせている):
  * - スタジオモード中
- * - 出力のトランジションが今映しているもの(トランジションの途中なら切り替え先)がシーンで、元のシーンとは別物
+ * - 出力のトランジションが今映しているもの(トランジションの途中なら切り替え先)がシーンで、
+ *   元のシーン(obs_frontend_get_current_scene() が返すシーン)とは別物
  * - 非公開のシーンで、名前が元のシーンと同じ
  *
  * 「シーンを複製」がオフなら、プログラムに映っているのは元のシーンそのものなので、nullptr を返す。
  *
- * @param program_scene 元のシーン(obs_frontend_get_current_scene() の戻り値)。
  * @return コピーのシーン(参照カウント付き。使い終わったら obs_source_release() で解放する)。
  * @retval nullptr スタジオモードでない、「シーンを複製」がオフ、または取れなかった。
  *
  * @note スレッド: UI スレッドから呼ぶこと。
  */
-obs_source_t *get_program_copy(obs_source_t *program_scene)
+obs_source_t *get_program_copy()
 {
-	if (!program_scene || !obs_frontend_preview_program_mode_active())
+	if (!in_studio_mode())
 		return nullptr;
 
-	obs_source_t *output = obs_get_output_source(0);
-	if (!output)
-		return nullptr;
-	obs_source_t *active = obs_source_get_type(output) == OBS_SOURCE_TYPE_TRANSITION
-				       ? obs_transition_get_active_source(output)
-				       : obs_source_get_ref(output);
-	obs_source_release(output);
+	obs_source_t *active = take_active_source(obs_get_output_source(0));
 	if (!active)
 		return nullptr;
 
+	obs_source_t *program_scene = obs_frontend_get_current_scene();
 	const char *active_name = obs_source_get_name(active);
-	const char *program_name = obs_source_get_name(program_scene);
-	const bool is_copy = active != program_scene && obs_scene_from_source(active) && obs_obj_is_private(active) &&
-			     active_name && program_name && std::strcmp(active_name, program_name) == 0;
+	const char *program_name = program_scene ? obs_source_get_name(program_scene) : nullptr;
+	const bool is_copy = program_scene && active != program_scene && obs_scene_from_source(active) &&
+			     obs_obj_is_private(active) && active_name && program_name &&
+			     std::strcmp(active_name, program_name) == 0;
+	obs_source_release(program_scene);
 	if (!is_copy) {
 		obs_source_release(active);
 		return nullptr;
@@ -663,25 +1017,10 @@ obs_source_t *get_program_copy(obs_source_t *program_scene)
  */
 std::vector<obs_sceneitem_t *> collect_managed_items(obs_scene_t *scene)
 {
-	struct search {
-		std::vector<obs_sceneitem_t *> found;
-
-		/// @brief 1 つのアイテムを調べる。グループなら中のアイテムも同じ関数で調べる。
-		static bool visit(obs_scene_t *, obs_sceneitem_t *item, void *param)
-		{
-			auto *ctx = static_cast<search *>(param);
-			if (is_managed_source(obs_sceneitem_get_source(item))) {
-				obs_sceneitem_addref(item);
-				ctx->found.push_back(item);
-			} else if (obs_sceneitem_is_group(item)) {
-				obs_sceneitem_group_enum_items(item, visit, param);
-			}
-			return true;
-		}
-	} ctx;
-
-	obs_scene_enum_items(scene, search::visit, &ctx);
-	return ctx.found;
+	const std::string name = active_source_name();
+	return collect_items_if(scene, [&name](obs_source_t *candidate) {
+		return is_managed_source(candidate, name.c_str());
+	});
 }
 
 /**
@@ -695,13 +1034,11 @@ std::vector<obs_sceneitem_t *> collect_managed_items(obs_scene_t *scene)
 std::vector<obs_sceneitem_t *> collect_program_copy_items()
 {
 	std::vector<obs_sceneitem_t *> items;
-	obs_source_t *program_scene = obs_frontend_get_current_scene();
-	obs_source_t *copy = get_program_copy(program_scene);
+	obs_source_t *copy = get_program_copy();
 	if (copy) {
 		items = collect_managed_items(obs_scene_from_source(copy));
 		obs_source_release(copy);
 	}
-	obs_source_release(program_scene);
 	return items;
 }
 
@@ -709,8 +1046,10 @@ std::vector<obs_sceneitem_t *> collect_program_copy_items()
  * @brief シーンアイテムの位置・大きさ・切り抜き・トランジションなどを、別のシーンアイテムに写す。
  *
  * @details
- * プログラムのコピーに Clipboard Image がまだないとき(コピーが作られた後に元のシーンへ追加したとき)に、
- * 元のシーンと同じ見た目で置くために使う。OBS 本体がシーンを複製するとき(duplicate_item_data())と同じ項目を写す。
+ * 次の 2 つの場面で使う。OBS 本体がシーンを複製するとき(duplicate_item_data())と同じ項目を写す。
+ * - プログラムのコピーに Clipboard Image がまだないとき(コピーが作られた後に元のシーンへ追加したとき)に、
+ *   元のシーンと同じ見た目で置く
+ * - 画像ソースを増やしたときに、新しい画像ソースのシーンアイテムに、それまでのアクティブの見た目を引き継ぐ
  * トランジションは、OBS 本体と同じく非公開のコピーを作って設定する(元のアイテムと共有しない)。
  *
  * @param dst 写し先のシーンアイテム。
@@ -761,9 +1100,7 @@ void copy_item_layout(obs_sceneitem_t *dst, obs_sceneitem_t *src)
  */
 void show_on_program_copy(obs_sceneitem_t *original, const SavedImage &image)
 {
-	obs_source_t *program_scene = obs_frontend_get_current_scene();
-	obs_source_t *copy = get_program_copy(program_scene);
-	obs_source_release(program_scene);
+	obs_source_t *copy = get_program_copy();
 	if (!copy)
 		return;
 
@@ -817,10 +1154,7 @@ int hide_on_program_copy(bool fade)
 	std::vector<obs_sceneitem_t *> items = collect_program_copy_items();
 	int hidden = 0;
 	for (obs_sceneitem_t *item : items) {
-		if (!obs_sceneitem_visible(item))
-			continue;
-		const bool changed = fade ? obs_sceneitem_set_visible(item, false) : hide_item_instantly(item);
-		if (changed)
+		if (hide_item(item, fade))
 			hidden++;
 	}
 	release_items(items);
@@ -912,6 +1246,72 @@ void show_new_image(obs_sceneitem_t *item, const SavedImage &image)
 }
 
 /**
+ * @brief 別キャンバスで今映っているシーンに置かれた Clipboard Image を、順に処理する。
+ *
+ * @details 表示は「今映っているシーンに、配信者が置いたものだけ」に行う決まりなので、
+ *          全シーンではなく今映っているシーンだけを見る。置いていなければ何もしない(追加しない)。
+ *
+ * @param source メインの Clipboard Image(別キャンバスにも同じソースが置かれる)。
+ * @param fn     アイテムごとに呼ぶ処理。引数はアイテム、そのキャンバス、そのシーン(ソースとして)。
+ *
+ * @note スレッド: UI スレッドから呼ぶこと。
+ */
+template<typename Fn> void for_each_item_on_other_canvases(obs_source_t *source, Fn fn)
+{
+	std::vector<obs_canvas_t *> canvases = collect_other_canvases();
+	for (obs_canvas_t *canvas : canvases) {
+		obs_source_t *scene_source = get_canvas_active_scene(canvas);
+		if (!scene_source)
+			continue;
+		std::vector<obs_sceneitem_t *> items = collect_items(obs_scene_from_source(scene_source), source);
+		for (obs_sceneitem_t *item : items)
+			fn(item, canvas, scene_source);
+		release_items(items);
+		obs_source_release(scene_source);
+	}
+	release_canvases(canvases);
+}
+
+/**
+ * @brief 別キャンバスで今映っているシーンの Clipboard Image を表示する。
+ *
+ * @details
+ * 画像ファイルはメインと同じソースなので、メインで設定した画像がそのまま出る。ここでは設定し直さない。
+ * 表示サイズ(そのキャンバスの大きさで計算)と最前面への移動は、メインと同じ決まりで行う。
+ * 自動で消すカウントは呼び出し元(plugin-main.cpp)で始めるので、self_changing を立てて表示する。
+ *
+ * @param source メインの Clipboard Image。
+ * @param image  表示する画像の情報(大きさの計算に使う)。
+ */
+void show_on_other_canvases(obs_source_t *source, const SavedImage &image)
+{
+	for_each_item_on_other_canvases(source, [&image](obs_sceneitem_t *item, obs_canvas_t *canvas,
+							 obs_source_t *scene_source) {
+		if (settings_get().always_on_top)
+			obs_sceneitem_set_order(item, OBS_ORDER_MOVE_TOP);
+		apply_display_size(item, image, canvas);
+		{
+			const SelfChangeScope scope;
+			obs_sceneitem_set_visible(item, true);
+		}
+		obs_log(LOG_INFO, "display: also showing in scene \"%s\" of canvas \"%s\"",
+			obs_source_get_name(scene_source), obs_canvas_get_name(canvas));
+	});
+}
+
+/**
+ * @brief 別キャンバスで今映っているシーンの Clipboard Image を、フェードアウトさせる。差し替えを始めるときに使う。
+ *
+ * @param source メインの Clipboard Image。
+ */
+void fade_out_on_other_canvases(obs_source_t *source)
+{
+	for_each_item_on_other_canvases(source, [](obs_sceneitem_t *item, obs_canvas_t *, obs_source_t *) {
+		hide_item(item, true);
+	});
+}
+
+/**
  * @brief 待ち中の差し替えを取り消す。待ちがなければ何もしない。
  */
 void cancel_swap()
@@ -960,7 +1360,13 @@ bool is_pending_swap_alive()
 /**
  * @brief フェードアウトが終わったときの処理。新しい画像に差し替えて、フェードインさせる。
  *
- * @details 待っている間にアイテムが削除されていたら、差し替えずに取り消す。
+ * @details
+ * 待っている間にアイテムが削除されていたら、差し替えずに取り消す。
+ *
+ * 差し替えた後に、古い画像の掃除を行う。掃除は、表示の操作が完了した時点で 1 回行う決まりで、
+ * 差し替えがある場合は、ここが完了の時点になる(差し替えがない場合は、plugin-main.cpp の show_saved_image() が行う)。
+ * 差し替えを待っている間は前の画像がまだ使用中なので、待ってから掃除すると、前の画像が上限の外にあれば一緒に削除できる。
+ * 差し替えが取り消されたとき(アイテムが削除されたなど)は掃除しない。次に画像を表示したときに掃除される。
  *
  * @note 呼び出し元: Qt(swap_timer の timeout)。
  * @note スレッド: UI スレッド。
@@ -985,9 +1391,13 @@ void finish_swap()
 	pending_swap.scene = nullptr;
 
 	show_new_image(item, image);
+	show_on_other_canvases(obs_sceneitem_get_source(item), image);
 	if (show_on_program)
 		show_on_program_copy(item, image);
 	obs_sceneitem_release(item);
+
+	/* 表示の操作がここで完了した。前の画像は使用中ではなくなったので、上限の外にあれば一緒に削除される */
+	cleanup_saved_images(clipboard_images_in_use());
 }
 
 /**
@@ -998,6 +1408,8 @@ void finish_swap()
  * 待っている間にもう一度貼られた場合は、待ち時間はそのままで、差し替え先だけを最新の画像にする
  * (最後に貼った画像が表示される。途中の画像が一瞬出たりはしない)。
  *
+ * 別キャンバスで今映っているシーンの Clipboard Image も一緒にフェードアウトさせ、差し替えた後に表示する
+ * (show_on_other_canvases())。
  * 設定の studio_mode_show_on_program がオンなら、プログラムのコピーも一緒にフェードアウトさせ、
  * 差し替えた後にコピーにも表示する(show_on_program_copy())。
  *
@@ -1031,6 +1443,7 @@ void start_swap(obs_sceneitem_t *item, obs_source_t *scene_source, const SavedIm
 		has_fade ? static_cast<int>(obs_sceneitem_get_transition_duration(item, false)) + SWAP_MARGIN_MS : 0;
 
 	obs_sceneitem_set_visible(item, false); /* フェードアウト開始 */
+	fade_out_on_other_canvases(obs_sceneitem_get_source(item));
 	/* プログラムのコピーにも表示する設定なら、コピーの画像も一緒にフェードアウトさせる */
 	if (pending_swap.show_on_program)
 		hide_on_program_copy(true);
@@ -1065,15 +1478,18 @@ std::vector<obs_weak_source_t *> watched_scenes;
  * 通知が届くまでの間に状態が変わっていても(貼った・消した・削除した)、今の状態に合った動きになるため。
  * 1. 差し替え中のアイテムが削除されていたら、差し替えを取り消す
  * 2. 差し替え中なら何もしない(表示が続いている扱い。カウントは貼ったときに始めている)
- * 3. どのシーンにも表示されていなければ、一時停止を解除してタイマーを止める
- *    (一時停止は、画像がどこかに表示されている間だけ続ける。残ったままだと、次に表示した画像が非表示にならないため)
+ * 3. どのシーンにも表示されていない、またはアクティブの画像ソースが削除されたなら、一時停止を解除してタイマーを止める
+ *    (一時停止は、画像がどこかに表示されている間だけ続ける。残ったままだと、次に表示した画像が非表示にならないため)。
+ *    アクティブが削除されると、一つ前の画像ソースがアクティブに戻る。それが表示中でも、削除した画像のタイマーでは非表示にしない
+ *    (表示したまま残す。タイマーが止まっているので、ドックには残り 0 秒の一時停止中と出る)
  * 4. 配信者が表示した(表示・追加の通知)なら、貼ったときと同じくカウントを始める
  *    (既にどこかに表示中でカウントしていた場合は、表示時間に戻る)
  *
- * @param shown 配信者が表示した通知(表示にした・表示状態で追加した)なら true。
- *              非表示にした・削除した通知なら false。
+ * @param shown          配信者が表示した通知(表示にした・表示状態で追加した)なら true。
+ *                       非表示にした・削除した通知なら false。
+ * @param active_removed 削除の通知で、通知のときのアクティブの画像ソースが、もうアクティブでないなら true。
  */
-void handle_visibility_changed(bool shown)
+void handle_visibility_changed(bool shown, bool active_removed = false)
 {
 	if (pending_swap.item && !is_pending_swap_alive()) {
 		obs_log(LOG_INFO, "display: swap target was removed");
@@ -1081,6 +1497,12 @@ void handle_visibility_changed(bool shown)
 	}
 	if (pending_swap.item)
 		return;
+
+	if (active_removed) {
+		obs_log(LOG_INFO, "display: the active source was removed");
+		auto_hide_on_image_hidden();
+		return;
+	}
 
 	if (!is_visible_in_any_scene()) {
 		obs_log(LOG_INFO, "display: Clipboard Image is not shown in any scene");
@@ -1121,6 +1543,32 @@ void queue_visibility_changed(bool shown)
 {
 	const uintptr_t value = (watch_generation.load() << 1) | (shown ? 1 : 0);
 	obs_queue_task(OBS_TASK_UI, visibility_changed_task, reinterpret_cast<void *>(value), false);
+}
+
+/// @brief 削除の通知を UI スレッドに回すときに渡す内容。
+struct RemovedNotice {
+	uintptr_t generation; ///< 通知を回したときの watch_generation。
+	std::string name;     ///< 削除されたアイテムのソースの名前(通知のときのアクティブの名前)。
+};
+
+/**
+ * @brief UI スレッドで、削除の通知を handle_visibility_changed() に渡す。
+ *
+ * @details
+ * アクティブの画像ソースそのものを削除したかは、通知のときのアクティブと今のアクティブを比べて判断する。
+ * OBS がソースを片付け終わるのは削除の通知より後で、この処理がその前に動くか後に動くかは決まっていない。
+ * - 片付けの前: アクティブは変わっていないが、どのシーンにも置かれていないので「非表示」になる
+ * - 片付けの後: アクティブが一つ前の画像ソースに変わっている
+ * どちらでも同じ動き(タイマーを止める)になるよう、後者も削除として扱う。
+ *
+ * @param param RemovedNotice(new で作ったもの。ここで解放する)。
+ */
+void item_removed_task(void *param)
+{
+	std::unique_ptr<RemovedNotice> notice(static_cast<RemovedNotice *>(param));
+	if (notice->generation != watch_generation.load())
+		return; /* 片付ける前に届いた古い通知 */
+	handle_visibility_changed(false, active_source_name() != notice->name);
 }
 
 /**
@@ -1188,6 +1636,7 @@ void on_item_add(void *, calldata_t *cd)
  * アイテムやソース・シーンを削除したときは、item_visible 通知は来ず、この通知だけが来る。
  * 削除で画面から消えたら、非表示と同じく一時停止を解除する(一時停止が残って、次の画像が消えなくなるのを防ぐ)。
  * ソースを削除したときは描画スレッドからシーンをロックしたまま届くので、UI スレッドに回すだけにする。
+ * アクティブの画像ソースそのものを削除したかを UI スレッドで判断できるよう、ソースの名前を一緒に渡す(item_removed_task())。
  *
  * @param cd 通知の内容("item": 削除されたシーンアイテム)。
  *
@@ -1196,9 +1645,11 @@ void on_item_add(void *, calldata_t *cd)
  */
 void on_item_remove(void *, calldata_t *cd)
 {
-	if (!clipboard_item_from(cd))
+	obs_sceneitem_t *item = clipboard_item_from(cd);
+	if (!item)
 		return;
-	queue_visibility_changed(false);
+	auto *notice = new RemovedNotice{watch_generation.load(), obs_source_get_name(obs_sceneitem_get_source(item))};
+	obs_queue_task(OBS_TASK_UI, item_removed_task, notice, false);
 }
 
 /// @brief watch_scene() で登録する通知と、その受け取り関数の組み合わせ。
@@ -1268,7 +1719,125 @@ void prune_watched_scenes()
 			     watched_scenes.end());
 }
 
+/**
+ * @brief プラグインの画像ソース(無印と番号付き)をすべて集める。削除の途中のものは除く。
+ *
+ * @details obs_enum_sources() はソースの一覧に鍵をかけたまま呼ぶので、その中では参照を取るだけにする
+ *          (削除などの操作は、集め終わってから行う)。
+ *
+ * @return 画像ソース(参照カウント付き。使い終わったら obs_source_release() で解放する)。番号の大きい順。
+ */
+std::vector<obs_source_t *> collect_managed_sources()
+{
+	std::vector<obs_source_t *> sources;
+	obs_enum_sources(
+		[](void *param, obs_source_t *candidate) {
+			if (is_image_source(candidate) && !obs_source_removed(candidate) &&
+			    managed_number(obs_source_get_name(candidate)) > 0) {
+				obs_source_t *ref = obs_source_get_ref(candidate);
+				if (ref)
+					static_cast<std::vector<obs_source_t *> *>(param)->push_back(ref);
+			}
+			return true;
+		},
+		&sources);
+	std::sort(sources.begin(), sources.end(), [](obs_source_t *a, obs_source_t *b) {
+		return managed_number(obs_source_get_name(a)) > managed_number(obs_source_get_name(b));
+	});
+	return sources;
+}
+
 } // namespace
+
+/**
+ * @brief 画像ソースを増やしたときに、前のアクティブの自動非表示を最後まで行うための記録。
+ *
+ * @details
+ * 前のアクティブは、増やした時点でアクティブではなくなり、プラグインは触らなくなる。
+ * ただしカウント中に増やしたときだけは、残り時間がたったら一度だけ非表示にしてから手放す。
+ * 次々に画像を出したとき、古い画像から順に消えていくようにするため(残したいときは、一時停止してから増やす)。
+ * 一時停止中に増やしたときは、記録しない(前の画像ソースはそのまま残る)。
+ */
+struct RetiringSource {
+	obs_weak_source_t *source; ///< 前のアクティブの画像ソース(弱い参照。配信者が削除したら消える)。
+	QTimer *timer;             ///< 残り時間を数えるタイマー。
+};
+
+/// @brief 自動非表示を待っている、前のアクティブの画像ソースの一覧。
+std::vector<RetiringSource> retiring_sources;
+
+/**
+ * @brief 前のアクティブの画像ソースを、全シーンで非表示にして手放す(retire_source() のタイマーが切れたとき)。
+ *
+ * @details
+ * 非表示にするのは表示中のアイテムだけ(フェードあり)。別キャンバスと、スタジオモードのプログラムのコピーも含める
+ * (アクティブを非表示にするときと同じ範囲)。配信者がすでに非表示にしていた・削除していたときは、何もしない。
+ *
+ * @param timer 切れたタイマー。
+ */
+void finish_retiring(QTimer *timer)
+{
+	auto it = std::find_if(retiring_sources.begin(), retiring_sources.end(),
+			       [timer](const RetiringSource &entry) { return entry.timer == timer; });
+	if (it == retiring_sources.end())
+		return;
+
+	obs_source_t *source = obs_weak_source_get_source(it->source);
+	if (source && !obs_source_removed(source)) {
+		int hidden = 0;
+		for_each_item_in_all_scenes(source, [&hidden](obs_sceneitem_t *item) {
+			if (hide_item(item, true))
+				hidden++;
+			return true;
+		});
+		fade_out_on_other_canvases(source);
+		if (in_studio_mode()) {
+			obs_source_t *copy = get_program_copy();
+			if (copy) {
+				std::vector<obs_sceneitem_t *> items =
+					collect_items(obs_scene_from_source(copy), source);
+				for (obs_sceneitem_t *item : items)
+					hide_item(item, true);
+				release_items(items);
+				obs_source_release(copy);
+			}
+		}
+		obs_log(LOG_INFO, "display: previous source \"%s\" hidden by its remaining time (%d item(s))",
+			obs_source_get_name(source), hidden);
+	}
+	obs_source_release(source);
+
+	obs_weak_source_release(it->source);
+	it->timer->deleteLater();
+	retiring_sources.erase(it);
+}
+
+/**
+ * @brief 前のアクティブの画像ソースを、残り時間がたったら一度だけ非表示にするよう記録する。
+ *
+ * @param source       前のアクティブの画像ソース。
+ * @param remaining_ms 自動で非表示になるまでの残り時間(ミリ秒)。
+ */
+void retire_source(obs_source_t *source, int remaining_ms)
+{
+	auto *timer = new QTimer();
+	timer->setSingleShot(true);
+	QObject::connect(timer, &QTimer::timeout, [timer]() { finish_retiring(timer); });
+	retiring_sources.push_back({obs_source_get_weak_source(source), timer});
+	timer->start(remaining_ms);
+	obs_log(LOG_INFO, "display: previous source \"%s\" will be hidden in %d ms", obs_source_get_name(source),
+		remaining_ms);
+}
+
+/// @brief 自動非表示を待っている前のアクティブを、すべて忘れる(非表示にはしない)。片付けのときに呼ぶ。
+void clear_retiring_sources()
+{
+	for (RetiringSource &entry : retiring_sources) {
+		delete entry.timer;
+		obs_weak_source_release(entry.source);
+	}
+	retiring_sources.clear();
+}
 
 /**
  * @brief 画像ファイルを、現在のシーンに表示する。
@@ -1278,7 +1847,7 @@ void prune_watched_scenes()
  * @note 呼び出し元: plugin-main.cpp の show_saved_image()。
  * @note スレッド: UI スレッド。
  */
-bool show_image_on_current_scene(const SavedImage &image)
+bool show_image_on_current_scene(const SavedImage &image, bool new_source)
 {
 	/*
 	 * 配信に出ているシーン(スタジオモードではプログラム側)を取得する。
@@ -1294,8 +1863,23 @@ bool show_image_on_current_scene(const SavedImage &image)
 		return false;
 	}
 
-	obs_source_t *source = get_or_create_image_source(image.path.c_str());
+	/*
+	 * 新しい画像ソースを作るときは、それまでのアクティブ(prev)の設定を引き継ぐ。
+	 * 同じシーンで続けて別の画像を出すのに、画像ソースを増やすたびに見た目が変わらないようにするため。
+	 * プロパティとフィルタはソースが持つのでいつも写す。位置などはシーンアイテムが持つので、今のシーンに置かれているときだけ写す
+	 */
+	obs_source_t *prev = new_source ? find_managed_source() : nullptr;
+	obs_sceneitem_t *prev_item = prev ? find_scene_item(scene, prev) : nullptr;
+	/* 前のアクティブがカウント中か。アクティブが変わる前(新しい画像ソースを作る前)に問い合わせる */
+	const AutoHideStatus prev_status = prev ? auto_hide_status() : AutoHideStatus();
+
+	obs_source_t *source = get_or_create_image_source(image.path.c_str(), new_source, prev);
+	/* 前のアクティブがカウント中なら、残り時間がたったら一度だけ非表示にする(一時停止中なら、そのまま残す) */
+	if (source && prev && source != prev && prev_status.state == AutoHideState::Counting)
+		retire_source(prev, prev_status.remaining_ms);
+	obs_source_release(prev);
 	if (!source) {
+		obs_sceneitem_release(prev_item);
 		obs_source_release(scene_source);
 		return false;
 	}
@@ -1303,8 +1887,10 @@ bool show_image_on_current_scene(const SavedImage &image)
 	/* 現在のシーンに専用ソースが置かれているか探す(グループの中も含む)。なければ追加して画面中央に置く */
 	obs_sceneitem_t *item = find_scene_item(scene, source);
 	if (item) {
-		/* 既にある: 配信者が動かした位置を尊重し、位置は変えない */
-		/* グループの中にあるかをログに残す(不具合調査用)。戻り値は参照カウントを持たないので解放しない */
+		/*
+		 * 既にある: 配信者が動かした位置を尊重し、位置は変えない。
+		 * グループの中にあるかをログに残す(不具合調査用)。戻り値は参照カウントを持たないので解放しない
+		 */
 		obs_sceneitem_t *group = obs_sceneitem_get_group(scene, item);
 		if (group)
 			obs_log(LOG_INFO, "display: reusing item in group \"%s\" of scene \"%s\"",
@@ -1319,18 +1905,34 @@ bool show_image_on_current_scene(const SavedImage &image)
 			obs_log(LOG_WARNING, "display: failed to add source to scene \"%s\"",
 				obs_source_get_name(scene_source));
 			notice_report(Notice::DisplayFailed);
+			obs_sceneitem_release(prev_item);
 			obs_source_release(source);
 			obs_source_release(scene_source);
 			return false;
 		}
-		/* 初めて追加したときだけの設定: 位置(画面中央)と、表示・非表示のフェード。以降は設定し直さない */
-		apply_default_position(item);
-		set_initial_fade_transitions(item);
+		/*
+		 * 初めて追加したときだけの設定(以降は設定し直さない)。
+		 * - 前の画像ソースが今のシーンにある: その見た目(回転・切り抜き・境界・トランジションなど)を写し、
+		 *   位置だけは、初めて追加したときと同じく画面中央にする
+		 * - ない: 画面中央に置き、表示・非表示のフェードを設定する
+		 */
+		if (prev_item) {
+			copy_item_layout(item, prev_item);
+			apply_default_position(item, false);
+			obs_log(LOG_INFO, "display: copied layout from the previous source");
+		} else {
+			apply_default_position(item);
+			set_initial_fade_transitions(item);
+		}
 		obs_log(LOG_INFO, "display: added to scene \"%s\"", obs_source_get_name(scene_source));
 	}
+	obs_sceneitem_release(prev_item);
 
-	/* 通知の受け付けは起動完了時などに全シーン分まとめて登録している。念のため、このシーンも確かめておく */
-	watch_scene(scene_source);
+	/*
+	 * 通知の受け付けは起動完了時などに全シーン分まとめて登録している。念のため、表示するたびに登録し直す
+	 * (別キャンバスのシーンは、OBS の画面のシーン一覧の変更の通知が届かないので、後から作られたシーンをここで拾う)
+	 */
+	image_display_watch_scenes();
 
 	/*
 	 * 後から追加されたソースに隠れないよう、最前面に移す(「常に最前面に表示する」がオンのとき。既定オン)。
@@ -1350,9 +1952,13 @@ bool show_image_on_current_scene(const SavedImage &image)
 	} else {
 		/* 非表示: 画像を設定してフェードイン */
 		show_new_image(item, image);
+		show_on_other_canvases(source, image);
 		if (settings_get().studio_mode_show_on_program && in_studio_mode())
 			show_on_program_copy(item, image);
 	}
+
+	/* 設定画面の「ソース」のタブの「最終表示」のため */
+	record_last_shown(source);
 
 	obs_sceneitem_release(item);
 	obs_source_release(source);
@@ -1376,18 +1982,15 @@ void hide_clipboard_image(bool fade)
 
 	obs_source_t *source = find_managed_source();
 	if (!source) {
-		obs_log(LOG_INFO, "display: nothing to hide (no \"%s\")", SOURCE_NAME);
+		obs_log(LOG_INFO, "display: nothing to hide (no \"%s\")", active_source_name().c_str());
 		return;
 	}
 
 	/* 全シーンの Clipboard Image のうち、表示中のものだけ非表示にする。fade なら非表示トランジションでフェードアウトする */
 	int hidden = 0;
 	for_each_item_in_all_scenes(source, [fade, &hidden](obs_sceneitem_t *item) {
-		if (obs_sceneitem_visible(item)) {
-			const bool changed = fade ? obs_sceneitem_set_visible(item, false) : hide_item_instantly(item);
-			if (changed)
-				hidden++;
-		}
+		if (hide_item(item, fade))
+			hidden++;
 		return true;
 	});
 	obs_source_release(source);
@@ -1414,11 +2017,10 @@ void image_display_watch_scenes()
 {
 	prune_watched_scenes();
 
-	obs_frontend_source_list scenes = {};
-	obs_frontend_get_scenes(&scenes);
-	for (size_t i = 0; i < scenes.sources.num; i++)
-		watch_scene(scenes.sources.array[i]);
-	obs_frontend_source_list_free(&scenes);
+	for_each_scene([](obs_source_t *scene_source) {
+		watch_scene(scene_source);
+		return true;
+	});
 }
 
 /**
@@ -1434,6 +2036,7 @@ void image_display_shutdown()
 	cancel_swap();
 	delete swap_timer;
 	swap_timer = nullptr;
+	clear_retiring_sources();
 }
 
 /**
@@ -1468,7 +2071,51 @@ std::vector<std::string> clipboard_images_in_use()
 	if (pending_swap.item && !pending_swap.image.path.empty())
 		paths.push_back(pending_swap.image.path);
 
+	/*
+	 * 非アクティブの画像ソース(番号が一番大きくないもの)も、表示したまま残していることがある。
+	 * プラグインは触らないが、参照している画像を掃除で消すと画面から消えるので、使用中に含めて残す。
+	 * obs_enum_sources() はソースの一覧をロックしたまま呼ぶので、その中では参照を取るだけにする
+	 */
+	std::vector<obs_source_t *> managed;
+	obs_enum_sources(
+		[](void *param, obs_source_t *candidate) {
+			if (is_image_source(candidate) && managed_number(obs_source_get_name(candidate)) > 0)
+				static_cast<std::vector<obs_source_t *> *>(param)->push_back(
+					obs_source_get_ref(candidate));
+			return true;
+		},
+		&managed);
+	for (obs_source_t *candidate : managed) {
+		const std::string file = candidate ? image_file_of(candidate) : std::string();
+		if (!file.empty() && std::find(paths.cbegin(), paths.cend(), file) == paths.cend())
+			paths.push_back(file);
+		obs_source_release(candidate);
+	}
+
+	/*
+	 * スタジオモードで「ソースを複製」がオンだと、プログラムのコピーの中の Clipboard Image は別のソースになり、
+	 * 元とは別の画像ファイルを参照していることがある(次のトランジションまで、前の画像を配信に映している)。
+	 * そのファイルを消すと、OBS の画像ソースが読み直して、配信に出ている画像が消える。使用中に含めて残す
+	 */
+	std::vector<obs_sceneitem_t *> copy_items = collect_program_copy_items();
+	for (obs_sceneitem_t *item : copy_items) {
+		const std::string file = image_file_of(obs_sceneitem_get_source(item));
+		if (!file.empty() && std::find(paths.cbegin(), paths.cend(), file) == paths.cend())
+			paths.push_back(file);
+	}
+	release_items(copy_items);
+
 	return paths;
+}
+
+/**
+ * @brief フェードでの差し替えを待っている途中かどうかを返す。
+ *
+ * @details 仕様の詳細は image-display.hpp の宣言側を参照。
+ */
+bool is_clipboard_image_swap_pending()
+{
+	return pending_swap.item != nullptr;
 }
 
 /**
@@ -1520,6 +2167,133 @@ void clear_clipboard_image()
 		}
 		release_items(items);
 	}
+	obs_log(LOG_INFO, "display: cleared the image of \"%s\"", obs_source_get_name(source));
 	obs_source_release(source);
-	obs_log(LOG_INFO, "display: cleared the image of \"%s\"", SOURCE_NAME);
+}
+
+/**
+ * @brief プラグインの画像ソースを一覧にする。
+ * @details 仕様の詳細は image-display.hpp の宣言側を参照。
+ */
+std::vector<ClipboardSourceInfo> list_clipboard_sources()
+{
+	/* シーンは、メインのキャンバス(OBS のシーン一覧の順)、別キャンバスの順に集める。キャンバスの名前も覚えておく */
+	struct SceneEntry {
+		obs_source_t *scene;
+		std::string canvas;
+	};
+	std::vector<SceneEntry> scenes;
+	obs_frontend_source_list main_scenes = {};
+	obs_frontend_get_scenes(&main_scenes);
+	for (size_t i = 0; i < main_scenes.sources.num; i++)
+		scenes.push_back({obs_source_get_ref(main_scenes.sources.array[i]), std::string()});
+	obs_frontend_source_list_free(&main_scenes);
+
+	std::vector<obs_canvas_t *> canvases = collect_other_canvases();
+	for (obs_canvas_t *canvas : canvases) {
+		const char *canvas_name = obs_canvas_get_name(canvas);
+		std::vector<obs_source_t *> canvas_scenes;
+		obs_canvas_enum_scenes(
+			canvas,
+			[](void *param, obs_source_t *scene_source) {
+				static_cast<std::vector<obs_source_t *> *>(param)->push_back(
+					obs_source_get_ref(scene_source));
+				return true;
+			},
+			&canvas_scenes);
+		for (obs_source_t *scene_source : canvas_scenes)
+			scenes.push_back({scene_source, canvas_name ? canvas_name : ""});
+	}
+	release_canvases(canvases);
+
+	std::vector<ClipboardSourceInfo> list;
+	std::vector<obs_source_t *> sources = collect_managed_sources();
+	for (obs_source_t *source : sources) {
+		ClipboardSourceInfo info;
+		info.name = obs_source_get_name(source);
+		info.last_shown = last_shown_of(source);
+		for (const SceneEntry &entry : scenes) {
+			obs_scene_t *scene = entry.scene ? obs_scene_from_source(entry.scene) : nullptr;
+			if (!scene)
+				continue;
+			std::vector<obs_sceneitem_t *> items = collect_items(scene, source);
+			if (!items.empty()) {
+				info.scenes.push_back(obs_source_get_name(entry.scene));
+				info.canvases.push_back(entry.canvas);
+			}
+			release_items(items);
+		}
+		list.push_back(std::move(info));
+		obs_source_release(source);
+	}
+
+	for (SceneEntry &entry : scenes)
+		obs_source_release(entry.scene);
+	return list;
+}
+
+namespace {
+
+/**
+ * @brief プラグインの画像ソースを 1 つ、すべてのシーンから削除する(remove_clipboard_sources() の 1 つ分)。
+ *
+ * @details
+ * 置かれているシーンアイテムを obs_sceneitem_remove() で削除する。OBS のソース一覧で配信者が削除するとき
+ * (OBSBasic::on_actionRemoveSource_triggered())と同じやり方にするため。最後のアイテムがなくなると、OBS がソースを片付ける。
+ * ソースそのものを obs_source_remove() で消すと、OBS のソース一覧が削除のたびに一覧を作り直し、
+ * まとめて消したときに処理が重なって画面が固まるので、アイテムが置かれているソースには使わない。
+ * どのシーンにも置かれていないソースだけは、ソースそのものを削除する(ソース一覧には出ていないので、作り直しは起きない)。
+ *
+ * @param name 削除するソースの名前。
+ */
+void remove_one_clipboard_source(const std::string &name)
+{
+	obs_source_t *source = obs_get_source_by_name(name.c_str());
+	const bool managed = source && is_image_source(source) && !obs_source_removed(source) &&
+			     managed_number(obs_source_get_name(source)) > 0;
+	if (!managed) {
+		obs_log(LOG_INFO, "display: source \"%s\" to remove was not found", name.c_str());
+		obs_source_release(source);
+		return;
+	}
+
+	int removed = 0;
+	for_each_item_in_all_scenes(source, [&removed](obs_sceneitem_t *item) {
+		obs_sceneitem_remove(item);
+		removed++;
+		return true;
+	});
+	/* スタジオモードのプログラムのコピーに置かれたものも消す(残るとソースが片付かないため) */
+	if (in_studio_mode()) {
+		obs_source_t *copy = get_program_copy();
+		if (copy) {
+			std::vector<obs_sceneitem_t *> items = collect_items(obs_scene_from_source(copy), source);
+			for (obs_sceneitem_t *item : items) {
+				obs_sceneitem_remove(item);
+				removed++;
+			}
+			release_items(items);
+			obs_source_release(copy);
+		}
+	}
+	if (removed == 0) {
+		obs_source_remove(source);
+		obs_log(LOG_INFO, "display: removed source \"%s\" (not in any scene)", name.c_str());
+	} else {
+		obs_log(LOG_INFO, "display: removed %d item(s) of \"%s\"", removed, name.c_str());
+	}
+	obs_source_release(source);
+}
+
+} // namespace
+
+/**
+ * @brief プラグインの画像ソースを、すべてのシーンから削除する。
+ * @details 仕様の詳細は image-display.hpp の宣言側を参照。
+ */
+void remove_clipboard_sources(const std::vector<std::string> &names)
+{
+	obs_log(LOG_INFO, "display: removing %d source(s)", static_cast<int>(names.size()));
+	for (const std::string &name : names)
+		remove_one_clipboard_source(name);
 }
