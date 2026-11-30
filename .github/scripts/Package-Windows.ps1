@@ -69,7 +69,7 @@ function Package {
     Compress-Archive -Force @CompressArgs
     Log-Group
 
-    # インストーラー(exe)を作る。中身は zip と同じフォルダから取る(#74)。
+    # インストーラー(exe)を作る。中身は zip と同じフォルダから取る。
     # リリースの作成(push.yaml)は *.exe も拾うため、ここで release に置けば配布物に入る。
     Log-Group "Building installer for ${ProductName}..."
     $Iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
